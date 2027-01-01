@@ -9,7 +9,8 @@ function Download([string]$Url,[string]$Target){
     if(!(Test-Path -LiteralPath $Target)) { Invoke-WebRequest -Uri $Url -OutFile $Target -TimeoutSec 180 }
 }
 $archive=Join-Path $vendor 'ffmpeg-lgpl.zip'
-$url='https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-12-15-40/ffmpeg-n8.1.3-35-gf1acb0a266-win64-lgpl-shared-8.1.zip'
+# Upstream deletes its daily builds, so an unmodified copy is kept in this repository's releases.
+$url='https://github.com/gguma109/PocketCoder/releases/download/deps-ffmpeg-n8.1.3-35-gf1acb0a266/ffmpeg-n8.1.3-35-gf1acb0a266-win64-lgpl-shared-8.1.zip'
 $expected='bb6eedd1978549c84e8dff7b72c885df090db6a6ee1de44e76c8855babea495c'
 Download $url $archive
 if((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected){throw 'FFmpeg checksum mismatch; refusing to bundle'}
