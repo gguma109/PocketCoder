@@ -28,13 +28,13 @@ class LoginUiTest {
             assertFalse(views.filterIsInstance<TextView>().any { it.text.toString() == "Q" })
             typed.requestFocus()
             typed.performClick()
-            assertEquals(View.GONE, root.findViewWithTag<View>("controlScroll").visibility)
+            assertEquals(View.GONE, root.findViewWithTag<View>("mouseControls").visibility)
             typed.setText("한글 English\n두 번째 줄")
             assertEquals("한글 English\n두 번째 줄", typed.text.toString())
             views.single { it.contentDescription == "입력창 비우기" }.performClick()
             assertEquals("", typed.text.toString())
             root.findViewWithTag<View>("mouseToggle").performClick()
-            assertEquals(View.VISIBLE, root.findViewWithTag<View>("controlScroll").visibility)
+            assertEquals(View.VISIBLE, root.findViewWithTag<View>("mouseControls").visibility)
             assertFalse(typed.hasFocus())
         } finally { controller.pause().stop().destroy() }
     }

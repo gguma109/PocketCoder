@@ -22,8 +22,8 @@ class AllFeaturesTest {
         assertTrue(lease.join("phone2", "S25").mine)
     }
     @Test fun qrRejectsPublicAddressesCredentialsAndForeignLinks() {
-        assertEquals("100.82.90.67:8765", parseConnectionQr("pocketcoder://connect?host=100.82.90.67&port=8765&v=1"))
-        listOf("https://evil.example/", "pocketcoder://connect?host=8.8.8.8", "pocketcoder://connect?host=100.82.90.67&token=secret", "pocketcoder://connect?host=100.999.0.1").forEach {
+        assertEquals("100.64.0.1:8765", parseConnectionQr("pocketcoder://connect?host=100.64.0.1&port=8765&v=1"))
+        listOf("https://evil.example/", "pocketcoder://connect?host=8.8.8.8", "pocketcoder://connect?host=100.64.0.1&token=secret", "pocketcoder://connect?host=100.999.0.1").forEach {
             assertTrue(runCatching { parseConnectionQr(it) }.isFailure)
         }
     }

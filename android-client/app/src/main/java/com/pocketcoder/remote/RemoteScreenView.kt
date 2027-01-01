@@ -11,6 +11,22 @@ class RemoteScreenView(context: Context, private val onTap: (Int, Int) -> Unit) 
     @Volatile var videoSurface: Surface? = null
         private set
     var onPresentedFrame: () -> Unit = {}
+    var onZoomChanged: (Boolean) -> Unit = {}
+    /** Width / height of the PC picture; the workspace sizes itself around it. */
+    var contentAspect = 16f / 9
+        private set
+    /**
+     * When set, one finger on the picture steers the mouse, and two fingers scroll, pinch or (while zoomed) pan.
+     * Without it one finger pans a zoomed picture.
+     */
+    var pad: TrackPadView? = null
+    private enum class TwoFinger { NONE, UNDECIDED, WHEEL, VIEW }
+    private var twoFinger = TwoFinger.NONE
+    private var startSpan = 0f
+    private var startFocusX = 0f
+    private var startFocusY = 0f
+    private var focusX = 0f
+    private var focusY = 0f
     private var videoWidth = 0
     private var videoHeight = 0
     private var videoMode = false
@@ -25,6 +41,7 @@ class RemoteScreenView(context: Context, private val onTap: (Int, Int) -> Unit) 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             moved = true
+            if (pad != null && twoFinger != TwoFinger.VIEW) return true
             zoom *= detector.scaleFactor
             return true
         }
@@ -32,7 +49,7 @@ class RemoteScreenView(context: Context, private val onTap: (Int, Int) -> Unit) 
     private val texture = TextureView(context).apply { surfaceTextureListener = this@RemoteScreenView }
     private val bitmapView = BitmapView(context)
     var zoom: Float = 1f
-        set(value) { field = value.coerceIn(1f, 6f); updateGeometry(); bitmapView.invalidate() }
+        set(value) { field = value.coerceIn(1f, 6f); updateGeometry(); bitmapView.invalidate(); onZoomChanged(field > 1.01f) }
     fun resetZoom() { panX = 0f; panY = 0f; zoom = 1f }
     init {
         setBackgroundColor(Color.rgb(11, 18, 31))
@@ -68,6 +85,7 @@ class RemoteScreenView(context: Context, private val onTap: (Int, Int) -> Unit) 
     private fun updateGeometry() {
         val w = if (videoMode) videoWidth else bitmapView.frame?.width ?: return
         val h = if (videoMode) videoHeight else bitmapView.frame?.height ?: return
+        if (w > 0 && h > 0 && contentAspect != w.toFloat() / h) { contentAspect = w.toFloat() / h; parent?.requestLayout() }
         if (w <= 0 || h <= 0 || width <= 0 || height <= 0) return
         val scale = min(width.toFloat() / w, height.toFloat() / h) * zoom
         val sw = w * scale; val sh = h * scale
@@ -83,6 +101,7 @@ class RemoteScreenView(context: Context, private val onTap: (Int, Int) -> Unit) 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) { super.onSizeChanged(w, h, oldw, oldh); updateGeometry() }
     override fun onInterceptTouchEvent(event: MotionEvent) = true
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        pad?.let { steer(it, event) }
         scaleDetector.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -92,7 +111,7 @@ class RemoteScreenView(context: Context, private val onTap: (Int, Int) -> Unit) 
             MotionEvent.ACTION_POINTER_DOWN -> moved = true
             MotionEvent.ACTION_MOVE -> {
                 if (kotlin.math.abs(event.x - downX) + kotlin.math.abs(event.y - downY) > 8 * resources.displayMetrics.density) moved = true
-                if (event.pointerCount == 1 && zoom > 1 && !scaleDetector.isInProgress) {
+                if (pad == null && event.pointerCount == 1 && zoom > 1 && !scaleDetector.isInProgress) {
                     panX += event.x - lastX; panY += event.y - lastY
                     updateGeometry(); bitmapView.invalidate()
                 }
@@ -100,12 +119,40 @@ class RemoteScreenView(context: Context, private val onTap: (Int, Int) -> Unit) 
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> parent?.requestDisallowInterceptTouchEvent(false)
         }
-        if (event.actionMasked == MotionEvent.ACTION_UP && !moved && drawRect.contains(event.x, event.y)) {
+        if (event.actionMasked == MotionEvent.ACTION_UP && !moved && pad?.dragMode != true && drawRect.contains(event.x, event.y)) {
             onTap((((event.x - drawRect.left) / drawRect.width()) * 10000).toInt().coerceIn(0, 10000),
                 (((event.y - drawRect.top) / drawRect.height()) * 10000).toInt().coerceIn(0, 10000))
             performClick()
         }
         return true
+    }
+    private fun steer(pad: TrackPadView, event: MotionEvent) {
+        fun span() = kotlin.math.hypot(event.getX(0) - event.getX(1), event.getY(0) - event.getY(1))
+        fun midX() = (event.getX(0) + event.getX(1)) / 2
+        fun midY() = (event.getY(0) + event.getY(1)) / 2
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { twoFinger = TwoFinger.NONE; pad.onTouchEvent(event) }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount == 2) {
+                    twoFinger = TwoFinger.UNDECIDED
+                    startSpan = span(); startFocusX = midX(); startFocusY = midY(); focusX = startFocusX; focusY = startFocusY
+                }
+                pad.onTouchEvent(event) // Releases a drag and stops steering until every finger is up.
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount < 2) { pad.onTouchEvent(event); return }
+                val density = resources.displayMetrics.density
+                if (twoFinger == TwoFinger.UNDECIDED) {
+                    val shift = kotlin.math.hypot(midX() - startFocusX, midY() - startFocusY)
+                    if (kotlin.math.abs(span() - startSpan) > 20 * density || zoom > 1 && shift > 8 * density) twoFinger = TwoFinger.VIEW
+                    else if (shift > 14 * density) twoFinger = TwoFinger.WHEEL
+                }
+                if (twoFinger == TwoFinger.WHEEL) pad.onTouchEvent(event)
+                else if (twoFinger == TwoFinger.VIEW) { panX += midX() - focusX; panY += midY() - focusY; updateGeometry(); bitmapView.invalidate() }
+                focusX = midX(); focusY = midY()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pad.onTouchEvent(event)
+        }
     }
     override fun performClick(): Boolean { super.performClick(); return true }
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) { videoSurface = Surface(surface); updateGeometry() }

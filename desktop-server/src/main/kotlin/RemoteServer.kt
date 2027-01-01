@@ -76,7 +76,7 @@ fun main(args: Array<String>) {
         checkIdentity
     } else { ex: HttpExchange -> bearerAuthorized(ex, token!!) }
     val authorize: (HttpExchange) -> Boolean = { ex ->
-        ex.responseHeaders.set("X-PocketCoder-Version", "0.9.6")
+        ex.responseHeaders.set("X-PocketCoder-Version", "0.10.0")
         ex.responseHeaders.set("X-PocketCoder-Auth", authMode)
         verifyIdentity(ex)
     }
@@ -107,7 +107,7 @@ fun main(args: Array<String>) {
     server.createContext("/health") { ex ->
         guarded(ex, authorize, "GET") {
             val current = app.currentBounds()
-            send(ex, 200, "application/json; charset=utf-8", """{"ok":true,"version":"0.9.6","width":${current.width},"height":${current.height},"display":${app.selectedDisplay},"displayRevision":${app.displayRevision},"stream":"mjpeg","fps":$fps,"auth":"$authMode","video":"${if (videoEncoder != null) "h264" else "mjpeg"}","videoFps":${videoEncoder?.fps ?: fps},"capture":"${videoEncoder?.capture ?: "gdi"}","input":"stream","controlLease":true,"cursorlessVideo":true,"cursorChannel":${cursorHub.available},"audio":${audioHub.available},"multiView":4,"instance":"$instance","displays":${devices.size}}""".toByteArray())
+            send(ex, 200, "application/json; charset=utf-8", """{"ok":true,"version":"0.10.0","width":${current.width},"height":${current.height},"display":${app.selectedDisplay},"displayRevision":${app.displayRevision},"stream":"mjpeg","fps":$fps,"auth":"$authMode","video":"${if (videoEncoder != null) "h264" else "mjpeg"}","videoFps":${videoEncoder?.fps ?: fps},"capture":"${videoEncoder?.capture ?: "gdi"}","input":"stream","controlLease":true,"cursorlessVideo":true,"hevc":${videoEncoder?.hevc == true},"clipboard":true,"cursorChannel":${cursorHub.available},"audio":${audioHub.available},"multiView":4,"instance":"$instance","displays":${devices.size}}""".toByteArray())
         }
     }
     server.createContext("/cursor") { ex ->
@@ -128,12 +128,13 @@ fun main(args: Array<String>) {
         guarded(ex, authorize, "GET") {
             val hub = videoHub ?: run { sendError(ex, 404, "H.264 encoder unavailable"); return@guarded }
             val query = decodeForm(ex.requestURI.rawQuery.orEmpty())
-            val profile = try { VideoProfile((query["fps"]?.toIntOrNull() ?: 60).coerceIn(30, 120), query["quality"] ?: "native", (query["mbps"]?.toIntOrNull() ?: 40).coerceIn(5, 80), drawCursor = query["cursor"] != "0") }
+            val profile = try { VideoProfile((query["fps"]?.toIntOrNull() ?: 60).coerceIn(30, 120), query["quality"] ?: "native", (query["mbps"]?.toIntOrNull() ?: 40).coerceIn(2, 80), drawCursor = query["cursor"] != "0", codec = if (query["codec"] == "hevc" && videoEncoder?.hevc == true) "hevc" else "h264") }
                 catch (_: IllegalArgumentException) { sendError(ex, 400, "Invalid video profile"); return@guarded }
             if (!streamSlot.tryAcquire()) { sendError(ex, 409, "Maximum four viewers"); return@guarded }
             try {
                 hub.subscribe(app.currentBounds(), profile, live = query["live"] == "1").use { subscription ->
                     ex.responseHeaders.set("Content-Type", "application/x-pocketcoder-avc")
+                    ex.responseHeaders.set("X-PocketCoder-Codec", profile.codec)
                     ex.sendResponseHeaders(200, 0)
                     DataOutputStream(ex.responseBody).use { output ->
                         writeVideoHeader(output, subscription.header)
@@ -177,6 +178,27 @@ fun main(args: Array<String>) {
             val result = mapOf("display" to app.selectedDisplay, "displayRevision" to app.displayRevision,
                 "viewers" to (videoHub?.viewers() ?: 0), "control" to state, "audio" to audioHub.available)
             send(ex, 200, "application/json", gson.toJson(result).toByteArray(Charsets.UTF_8))
+        }
+    }
+    // Text only, and only for the device that holds control: a viewer must not read what the PC user copied.
+    server.createContext("/clipboard") { ex ->
+        val method = if (ex.requestMethod == "POST") "POST" else "GET"
+        guarded(ex, authorize, method) {
+            val client = decodeForm(ex.requestURI.rawQuery.orEmpty())["client"].orEmpty()
+            if (client.isEmpty() || !lease.allows(deviceKey(ex, client))) { sendError(ex, 409, "Control is owned by another device"); return@guarded }
+            try {
+                if (method == "POST") {
+                    val body = ex.requestBody.use { it.readNBytes(MAX_CLIPBOARD_BYTES + 1) }
+                    if (body.size > MAX_CLIPBOARD_BYTES) { sendError(ex, 413, "Clipboard text too large"); return@guarded }
+                    if (body.isEmpty()) { sendError(ex, 400, "Clipboard text is empty"); return@guarded }
+                    app.writeClipboard(body.toString(Charsets.UTF_8))
+                    send(ex, 200, "application/json", """{"ok":true}""".toByteArray())
+                } else {
+                    val bytes = app.readClipboard()?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
+                    if (bytes.size > MAX_CLIPBOARD_BYTES) { sendError(ex, 413, "Clipboard text too large"); return@guarded }
+                    send(ex, 200, "text/plain; charset=utf-8", bytes)
+                }
+            } catch (_: IllegalStateException) { sendError(ex, 503, "Clipboard is in use by another program") }
         }
     }
     server.createContext("/connect-qr") { ex ->
@@ -556,6 +578,16 @@ private class DesktopController(private val robot: Robot, initialBounds: Rectang
         }
         pressedButtons.clear()
     }
+    fun readClipboard(): String? = synchronized(lock) { clipboardRetry {
+        val clipboard = Toolkit.getDefaultToolkit().systemClipboard
+        if (clipboard.isDataFlavorAvailable(java.awt.datatransfer.DataFlavor.stringFlavor)) clipboard.getData(java.awt.datatransfer.DataFlavor.stringFlavor) as String else null
+    } }
+    fun writeClipboard(text: String) = synchronized(lock) { clipboardRetry { Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null) } }
+    /** Windows lets one program hold the clipboard at a time; others normally release it within milliseconds. */
+    private fun <T> clipboardRetry(block: () -> T): T {
+        repeat(5) { try { return block() } catch (_: IllegalStateException) { Thread.sleep(40) } }
+        return block()
+    }
     private fun click(button: Int) { robot.mousePress(button); robot.mouseRelease(button) }
 
     private fun pasteUnicode(text: String) {
@@ -574,6 +606,7 @@ private class DesktopController(private val robot: Robot, initialBounds: Rectang
     }
 }
 
+private const val MAX_CLIPBOARD_BYTES = 1_048_576
 private inline fun Graphics2D.useGraphics(block: (Graphics2D) -> Unit) = try { block(this) } finally { dispose() }
 
 private fun selfTest() {
@@ -599,10 +632,10 @@ private fun selfTest() {
     check(!isPrivateBind("999.0.0.1"))
     check(isPrivateBind("100.64.0.0"))
     check(isPrivateBind("100.127.255.255"))
-    check(isPrivateBind("100.82.90.67"))
+    check(isPrivateBind("100.64.0.1"))
     check(!isPrivateBind("100.63.255.255"))
     check(!isPrivateBind("100.128.0.0"))
-    check(!isTailscaleAddress("100.82.90.67.attacker.example"))
+    check(!isTailscaleAddress("100.64.0.1.attacker.example"))
     val korean = "한".repeat(1000)
     val encoded = "type=text&value=" + java.net.URLEncoder.encode(korean, "UTF-8")
     check(encoded.toByteArray(StandardCharsets.UTF_8).size <= 32768)

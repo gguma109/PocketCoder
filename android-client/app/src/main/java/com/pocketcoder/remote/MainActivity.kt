@@ -35,14 +35,15 @@ class MainActivity : Activity() {
     private lateinit var workspace: RemoteWorkspace
     private lateinit var settingsOverlay: FrameLayout
     private lateinit var fullscreenButton: TextView
-    private lateinit var controlScroll: ScrollView
     private lateinit var mousePane: LinearLayout
-    private lateinit var composer: LinearLayout
-    private lateinit var shortcutStrip: HorizontalScrollView
+    private lateinit var moreKeys: LinearLayout
+    private lateinit var moreButton: TextView
+    private lateinit var fitButton: TextView
+    private lateinit var restoreButton: TextView
     private lateinit var mouseToggleButton: TextView
     private var mouseExpanded = true
     private lateinit var clearDraftButton: TextView
-    private val compactLandscape get() = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    private val landscape get() = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
     private lateinit var scrollStrip: ScrollStripView
     private lateinit var trackpad: TrackPadView
     private lateinit var dragButton: TextView
@@ -53,6 +54,8 @@ class MainActivity : Activity() {
     private val prefs get() = getSharedPreferences("pocketcoder", MODE_PRIVATE)
     private var connected = false
     private val modifiers = linkedSetOf<String>()
+    private val diagnostics by lazy { DiagnosticLog(filesDir) }
+    private val hardwareKeys = HardwareKeys { type, vk -> client.send(mapOf("type" to type, "vk" to "$vk")) }
     private val modifierButtons = mutableMapOf<String, TextView>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -75,15 +78,15 @@ class MainActivity : Activity() {
             onMetrics = { updateMetrics(it) },
             onControl = { mine, label ->
                 controlling = mine; controllerLabel = label
-                controlButton.text = if (mine) "조작 중" else "조작권"
-                controlButton.contentDescription = if (mine) "이 기기가 원격 PC 조작 중" else "원격 조작권 가져오기"
-                controlButton.background = round(if (mine) gold else keyBg, 8)
-                controlButton.setTextColor(if (mine) navy else white)
+                controlButton.visibility = if (mine) View.GONE else View.VISIBLE
                 if (!mine) { trackpad.cancelDrag(); trackpad.dragMode = false; scrollStrip.cancelTouch(); updateDragButton() }
                 scrollStrip.isEnabled = mine
             },
             audioEnabled = { prefs.getBoolean("audioEnabled", true) },
-            audioVolume = { prefs.getFloat("audioVolume", .7f) }
+            audioVolume = { prefs.getFloat("audioVolume", .7f) },
+            autoBitrate = { prefs.getBoolean("autoBitrate", true) },
+            allowHevc = { prefs.getBoolean("hevc", true) },
+            log = { diagnostics.write(it) }
         )
         buildLayout()
         checkForUpdates(false)
@@ -98,149 +101,99 @@ class MainActivity : Activity() {
 
     private fun buildLayout() {
         val outer = FrameLayout(this).apply { tag = "appRoot"; setBackgroundColor(navy); fitsSystemWindows = true; isFocusableInTouchMode = true }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(4), dp(10), dp(6))
-        }
-        outer.addView(root, FrameLayout.LayoutParams(match, match))
-        setContentView(outer)
-
-        val header = row().apply { gravity = Gravity.CENTER_VERTICAL }
-        val title = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        title.addView(text("POCKET CODER", 16f, gold, true))
-        status = text("●  연결 안 됨", 10f, muted).apply {
-            setSingleLine(true); ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        title.addView(status)
-        header.addView(title, LinearLayout.LayoutParams(0, match, 1f))
-        fullscreenButton = tile("전체", white, keyBg, 48, if (compactLandscape) 32 else 38) { toggleExpanded() }
-        header.addView(fullscreenButton)
-        headerButton = tile("연결", navy, gold, 58, if (compactLandscape) 32 else 38) { settingsOverlay.visibility = View.VISIBLE }
-        header.addView(headerButton, LinearLayout.LayoutParams(dp(58), dp(if (compactLandscape) 32 else 38)).apply { leftMargin = dp(6) })
-        root.addView(header, LinearLayout.LayoutParams(match, dp(if (compactLandscape) 34 else 46)))
-
-        val monitorBar = row().apply { gravity = Gravity.CENTER_VERTICAL }
-        monitorRow = row()
-        monitorBar.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false; addView(monitorRow)
-        }, LinearLayout.LayoutParams(0, dp(38), 1f))
-        monitorBar.addView(tile("−", white, keyBg, 36, 34) { screen.zoom -= .25f })
-        monitorBar.addView(tile("맞춤", muted, panel, 44, 34) { screen.resetZoom() })
-        monitorBar.addView(tile("+", white, keyBg, 36, 34) { screen.zoom += .25f })
-        root.addView(monitorBar, LinearLayout.LayoutParams(match, dp(if (compactLandscape) 36 else 40)))
-
-        screen = RemoteScreenView(this) { x, y -> send("tap", "x" to "$x", "y" to "$y") }.apply { tag = "remoteScreen"; onPresentedFrame = { client.framePresented() } }
-        val controls = LinearLayout(this).apply {
-            tag = "controlDeck"; orientation = LinearLayout.VERTICAL
-            background = round(panel, 14); setPadding(dp(6), dp(6), dp(6), dp(4))
-        }
-        val mouseHeader = row().apply { gravity = Gravity.CENTER_VERTICAL }
-        mouseHeader.addView(text(if (compactLandscape) "마우스" else "마우스 · 두 손가락 스크롤", 10f, muted), LinearLayout.LayoutParams(0, dp(28), 1f))
-        mouseToggleButton = tile("접기", white, keyBg, 56, 28) { toggleMouse() }
-        mouseToggleButton.tag = "mouseToggle"
-        dragButton = tile("드래그", white, keyBg, 62, 48) {
-            if (!controlling) { Toast.makeText(this, "먼저 조작권을 가져오세요", Toast.LENGTH_SHORT).show() }
-            else {
-                trackpad.cancelDrag(); trackpad.dragMode = !trackpad.dragMode
-                updateDragButton()
-            }
-        }
-        controlButton = tile("조작권", white, keyBg, 62, 48) { client.claimControl() }
-        mouseHeader.addView(mouseToggleButton)
-        controls.addView(mouseHeader, LinearLayout.LayoutParams(match, dp(28)))
-        val shortcuts = row()
-        listOf("ESC", "TAB", "PC ⌫", "Delete", "ENTER", "Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+A", "Ctrl+Z", "CTRL", "ALT", "SHIFT", "CMD", "←", "↑", "↓", "→", "PG↑", "PG↓").forEach { label ->
-            val width = when { label.startsWith("Ctrl+") -> 66; label in listOf("SHIFT", "CTRL", "PC ⌫", "Delete", "ENTER") -> 56; else -> 44 }
-            val button = tile(label, white, keyBg, width, 34) {
-                if (label.startsWith("Ctrl+")) {
-                    client.send(mapOf("type" to "key", "key" to label.substringAfter('+'), "ctrl" to "1"))
-                } else if (label in listOf("CTRL", "ALT", "SHIFT", "CMD")) toggleModifier(label)
-                else pressKey(when (label) { "PC ⌫" -> "BACKSPACE"; "Delete" -> "DELETE"; "←" -> "LEFT"; "↑" -> "UP"; "↓" -> "DOWN"; "→" -> "RIGHT"; "PG↑" -> "PAGEUP"; "PG↓" -> "PAGEDOWN"; else -> label })
-            }
-            if (label in listOf("CTRL", "ALT", "SHIFT", "CMD")) modifierButtons[label] = button
-            shortcuts.addView(button, LinearLayout.LayoutParams(dp(width), dp(34)).apply { rightMargin = dp(4) })
-        }
-        shortcutStrip = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(shortcuts) }
-        controls.addView(shortcutStrip, LinearLayout.LayoutParams(match, dp(36)))
-
-        val panes = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        controlScroll = ScrollView(this).apply {
-            tag = "controlScroll"; isFillViewport = true; isVerticalScrollBarEnabled = false; addView(panes)
-        }
-        controls.addView(controlScroll, LinearLayout.LayoutParams(match, 0, 1f))
-        mousePane = object : LinearLayout(this) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val bounded = View.MeasureSpec.makeMeasureSpec(minOf(View.MeasureSpec.getSize(widthMeasureSpec), dp(600)), View.MeasureSpec.EXACTLY)
-                super.onMeasure(bounded, heightMeasureSpec)
-            }
-        }.apply { orientation = LinearLayout.VERTICAL; tag = "mouseControls" }
-        val padRow = row()
+        status = text("●  연결 안 됨", 11f, muted).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }
+        fullscreenButton = tile("", white, keyBg, 42, 36) { toggleExpanded() }.apply { icon(R.drawable.ic_fullscreen); contentDescription = "PC 화면만 크게 보기" }
+        headerButton = tile("연결", navy, gold, 44, 36) { settingsOverlay.visibility = View.VISIBLE }.apply { tag = "settingsButton"; contentDescription = "연결 · 설정" }
+        monitorRow = LinearLayout(this).apply { orientation = if (landscape) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL }
+        screen = RemoteScreenView(this) { x, y -> returnKeyboardToPc(); send("tap", "x" to "$x", "y" to "$y") }.apply { tag = "remoteScreen"; onPresentedFrame = { client.framePresented() } }
         trackpad = TrackPadView(this,
             onMove = { dx, dy -> send("move", "dx" to "$dx", "dy" to "$dy") },
             onClick = { button -> send(if (button == "double") "double" else "click", "button" to if (button == "double") "left" else button) },
             onWheel = { send("wheel", "amount" to "$it") },
             onButton = { down -> send(if (down) "down" else "up", "button" to "left") }
         ).apply { tag = "mouseTrackpad"; contentDescription = "마우스 이동: 탭으로 클릭, 길게 눌러 우클릭"; sensitivity = prefs.getFloat("sensitivity", 2.1f); acceleration = prefs.getBoolean("acceleration", false) }
-        val padHeight = if (compactLandscape) 72 else 100
-        padRow.addView(trackpad, LinearLayout.LayoutParams(0, dp(padHeight), 1f))
-        val clickButtons = listOf("좌클릭", "우클릭").mapIndexed { index, label ->
-            tile(label, if (index == 0) navy else white, if (index == 0) gold else keyBg, 62, 48) {
-                send("click", "button" to if (index == 0) "left" else "right")
-            }.apply { textSize = 11f; contentDescription = label }
-        }
-        dragButton.apply { tag = "mouseDrag"; textSize = 11f; contentDescription = "드래그 끔: 켜면 이동할 때 왼쪽 버튼을 누릅니다" }
-        controlButton.apply { tag = "mouseControl"; textSize = 11f; contentDescription = "원격 조작권 가져오기" }
-        val mouseButtons = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; tag = "mouseSideButtons" }
-        if (compactLandscape) {
-            val actions = row()
-            (clickButtons + listOf(dragButton, controlButton)).forEachIndexed { index, button ->
-                button.setAutoSizeTextTypeUniformWithConfiguration(8, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
-                actions.addView(button, LinearLayout.LayoutParams(0, dp(48), 1f).apply { if (index > 0) leftMargin = dp(4) })
-            }
-            mouseButtons.addView(actions, LinearLayout.LayoutParams(match, dp(48)))
-        } else {
-            val clicks = row()
-            clickButtons.forEachIndexed { index, button ->
-                clicks.addView(button, LinearLayout.LayoutParams(dp(62), dp(48)).apply { if (index > 0) leftMargin = dp(4) })
-            }
-            mouseButtons.addView(clicks, LinearLayout.LayoutParams(match, dp(48)))
-            val modes = row()
-            modes.addView(dragButton, LinearLayout.LayoutParams(dp(62), dp(48)))
-            modes.addView(controlButton, LinearLayout.LayoutParams(dp(62), dp(48)).apply { leftMargin = dp(4) })
-            mouseButtons.addView(modes, LinearLayout.LayoutParams(match, dp(48)).apply { topMargin = dp(4) })
-            padRow.addView(mouseButtons, LinearLayout.LayoutParams(dp(128), dp(100)).apply { leftMargin = dp(6) })
-        }
         scrollStrip = ScrollStripView(this) { send("wheel", "amount" to "$it") }.apply { tag = "mouseScroll" }
-        padRow.addView(scrollStrip, LinearLayout.LayoutParams(dp(36), dp(padHeight)).apply { leftMargin = dp(6) })
-        mousePane.addView(padRow, LinearLayout.LayoutParams(match, dp(padHeight)))
-        if (compactLandscape) mousePane.addView(mouseButtons, LinearLayout.LayoutParams(match, dp(48)).apply { topMargin = dp(4) })
-        panes.addView(mousePane, LinearLayout.LayoutParams(match, wrap).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        dragButton = tile("드래그", white, keyBg, 62, 48) {
+            if (!controlling) toast("먼저 조작권을 가져오세요")
+            else { trackpad.cancelDrag(); trackpad.dragMode = !trackpad.dragMode; updateDragButton() }
+        }.apply { tag = "mouseDrag"; textSize = 13f; contentDescription = "드래그 끔: 켜면 이동할 때 왼쪽 버튼을 누릅니다" }
+        val leftClick = tile("좌클릭", navy, gold, 62, 48) { send("click", "button" to "left") }.apply { textSize = 14f }
+        val rightClick = tile("우클릭", white, keyBg, 62, 48) { send("click", "button" to "right") }.apply { textSize = 14f }
+        buildMoreKeys()
+        mousePane = object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val bounded = if (landscape) View.MeasureSpec.getSize(widthMeasureSpec) else minOf(View.MeasureSpec.getSize(widthMeasureSpec), dp(600))
+                super.onMeasure(View.MeasureSpec.makeMeasureSpec(bounded, View.MeasureSpec.EXACTLY), heightMeasureSpec)
+            }
+        }.apply { orientation = LinearLayout.VERTICAL; tag = "mouseControls" }
 
-        composer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; tag = "composer" }
-        val composeRow = row().apply { gravity = Gravity.CENTER_VERTICAL; if (compactLandscape) orientation = LinearLayout.VERTICAL }
-        typed = entry("여기에 입력", false).apply {
-            setSingleLine(false); inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            maxLines = 3; imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
-            setPadding(dp(10), dp(6), dp(10), dp(6)); showSoftInputOnFocus = true
-            tag = "phoneInput"
-            setOnFocusChangeListener { _, focused -> if (focused) setMouseExpanded(false) }
-            setOnClickListener { setMouseExpanded(false) }
+        val deck = LinearLayout(this).apply { tag = "controlDeck"; orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8)) }
+        val overlay = FrameLayout(this).apply { tag = "screenOverlay" }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        outer.addView(root, FrameLayout.LayoutParams(match, match))
+        setContentView(outer)
+        if (landscape) {
+            screen.pad = trackpad.apply { tapClicks = false }
+            val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6)) }
+            fun rail(view: View, weight: Float = 1f) = left.addView(view.apply { minimumHeight = dp(34) },
+                LinearLayout.LayoutParams(match, 0, weight).apply { if (left.childCount > 0) topMargin = dp(5) })
+            rail(headerButton)
+            rail(monitorRow)
+            rail(keyButton("ESC")); rail(keyButton("복사")); rail(keyButton("붙여넣기"))
+            rail(moreButton)
+            rail(tile("", white, keyBg, -1, 34) { startTyping() }.apply { icon(R.drawable.ic_keyboard); tag = "openInput"; contentDescription = "글자 입력" })
+            val leftRail = ScrollView(this).apply { tag = "leftRail"; isFillViewport = true; isVerticalScrollBarEnabled = false; addView(left) }
+            mousePane.setPadding(dp(6), dp(6), dp(6), dp(6))
+            listOf<Pair<View, Float>>(scrollStrip to 2.6f, dragButton to 1.1f, rightClick to 1.4f, leftClick to 2f).forEachIndexed { index, (view, weight) ->
+                mousePane.addView(view, LinearLayout.LayoutParams(match, 0, weight).apply { if (index > 0) topMargin = dp(6) })
+            }
+            deck.addView(buildComposer())
+            overlay.addView(status.apply { background = round(Color.argb(190, 17, 25, 39), 8); setPadding(dp(8), dp(4), dp(8), dp(4)) },
+                FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START).apply { setMargins(dp(8), dp(8), dp(8), 0) })
+            overlay.addView(moreKeys.apply { background = round(Color.argb(235, 17, 25, 39), 12); setPadding(dp(6), dp(6), dp(6), dp(6)); isClickable = true },
+                FrameLayout.LayoutParams(match, wrap, Gravity.BOTTOM).apply { setMargins(dp(6), 0, dp(6), dp(6)) })
+            workspace = RemoteWorkspace(this, screen, deck, overlay, leftRail, mousePane)
+        } else {
+            val header = row().apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(10), 0) }
+            header.addView(status, LinearLayout.LayoutParams(0, wrap, 1f).apply { rightMargin = dp(6) })
+            header.addView(object : HorizontalScrollView(this) {
+                // One or two monitors fit as they are; more of them scroll instead of pushing the status away.
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) =
+                    super.onMeasure(View.MeasureSpec.makeMeasureSpec(dp(132), View.MeasureSpec.AT_MOST), heightMeasureSpec)
+            }.apply { isHorizontalScrollBarEnabled = false; addView(monitorRow) }, LinearLayout.LayoutParams(wrap, dp(36)))
+            header.addView(fullscreenButton)
+            header.addView(headerButton, LinearLayout.LayoutParams(dp(44), dp(36)).apply { leftMargin = dp(5) })
+            root.addView(header, LinearLayout.LayoutParams(match, dp(48)))
+            fun keys(vararg views: View) = row().also { line ->
+                views.forEachIndexed { index, view -> line.addView(view, LinearLayout.LayoutParams(0, dp(36), 1f).apply { if (index > 0) leftMargin = dp(5) }) }
+                deck.addView(line, LinearLayout.LayoutParams(match, dp(36)).apply { bottomMargin = dp(6) })
+            }
+            keys(keyButton("ESC"), keyButton("TAB"), keyButton("Ctrl"), keyButton("Alt"), keyButton("Shift"), keyButton("Win"))
+            keys(keyButton("복사"), keyButton("붙여넣기"), keyButton("취소"), keyButton("PC→폰"), keyButton("폰→PC"), moreButton)
+            deck.addView(moreKeys)
+            val padRow = row()
+            padRow.addView(trackpad, LinearLayout.LayoutParams(0, match, 1f))
+            padRow.addView(scrollStrip, LinearLayout.LayoutParams(dp(46), match).apply { leftMargin = dp(6) })
+            mousePane.addView(padRow, LinearLayout.LayoutParams(match, 0, 1f))
+            val clicks = row()
+            clicks.addView(leftClick, LinearLayout.LayoutParams(0, match, 1.5f))
+            clicks.addView(dragButton, LinearLayout.LayoutParams(0, match, 1f).apply { leftMargin = dp(6); rightMargin = dp(6) })
+            clicks.addView(rightClick, LinearLayout.LayoutParams(0, match, 1.5f))
+            mousePane.addView(clicks, LinearLayout.LayoutParams(match, dp(50)).apply { topMargin = dp(6); bottomMargin = dp(6) })
+            deck.addView(mousePane, LinearLayout.LayoutParams(match, 0, 1f).apply { gravity = Gravity.CENTER_HORIZONTAL })
+            deck.addView(buildComposer())
+            workspace = RemoteWorkspace(this, screen, deck, overlay)
         }
-        val composerHeight = if (compactLandscape) 32 else 44
-        composeRow.addView(typed, if (compactLandscape) LinearLayout.LayoutParams(match, dp(composerHeight)) else LinearLayout.LayoutParams(0, dp(composerHeight), 1f))
-        val composeActions = if (compactLandscape) row().also { composeRow.addView(it, LinearLayout.LayoutParams(match, dp(composerHeight)).apply { topMargin = dp(4) }) } else composeRow
-        fun addComposeAction(button: TextView, width: Int, margin: Int, weight: Float = 1f) {
-            composeActions.addView(button, if (compactLandscape) LinearLayout.LayoutParams(0, dp(composerHeight), weight).apply { leftMargin = dp(margin) }
-                else LinearLayout.LayoutParams(dp(width), dp(composerHeight)).apply { leftMargin = dp(margin) })
-        }
-        addComposeAction(tile("전송", navy, gold, 52, composerHeight) { sendTyped() }, 52, if (compactLandscape) 0 else 5)
-        addComposeAction(tile("↵", white, keyBg, 36, composerHeight) { pressKey("ENTER") }.apply { textSize = 18f; contentDescription = "Enter" }, 36, 4, .65f)
-        clearDraftButton = tile("비우기", muted, keyBg, 44, composerHeight) { typed.text.clear() }.apply { contentDescription = "입력창 비우기" }
-        addComposeAction(clearDraftButton, 44, 4)
-        composer.addView(composeRow, LinearLayout.LayoutParams(match, dp(if (compactLandscape) composerHeight * 2 + 12 else composerHeight + 8)))
-
-        controls.addView(composer)
-        workspace = RemoteWorkspace(this, screen, controls).apply { tag = "workspace" }
+        // Shown only when they apply, so they cost no permanent space.
+        controlButton = tile("이 기기로 조작", navy, gold, 120, 40) { client.claimControl() }.apply { tag = "mouseControl"; visibility = View.GONE }
+        overlay.addView(controlButton, FrameLayout.LayoutParams(dp(120), dp(40), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(8) })
+        val corner = row()
+        fitButton = tile("맞춤", white, keyBg, 52, 36) { screen.resetZoom() }.apply { visibility = View.GONE; contentDescription = "확대 취소하고 전체 보기" }
+        restoreButton = tile("복귀", white, keyBg, 52, 36) { toggleExpanded() }.apply { visibility = View.GONE; contentDescription = "버튼 다시 보기" }
+        corner.addView(fitButton); corner.addView(restoreButton, leftMargin(6).apply { width = dp(52); height = dp(36) })
+        overlay.addView(corner, FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.END).apply { setMargins(0, dp(8), dp(8), 0) })
+        screen.onZoomChanged = { zoomed -> fitButton.visibility = if (zoomed) View.VISIBLE else View.GONE }
+        workspace.tag = "workspace"
         root.addView(workspace, LinearLayout.LayoutParams(match, 0, 1f))
         updateMonitors(1, 0)
 
@@ -288,11 +241,96 @@ class MainActivity : Activity() {
         outer.requestFocus()
     }
 
+    /** A PC key. Keys that toggle or combine look the same everywhere, so both orientations share this. */
+    private fun keyButton(label: String): TextView {
+        val modifier = mapOf("Ctrl" to "CTRL", "Alt" to "ALT", "Shift" to "SHIFT", "Win" to "CMD")[label]
+        val shortcut = mapOf("복사" to "C", "붙여넣기" to "V", "취소" to "Z", "잘라내기" to "X", "전체선택" to "A")[label]
+        val button = tile(label, white, keyBg, -1, 36) {
+            when {
+                modifier != null -> toggleModifier(modifier)
+                shortcut != null -> client.send(mapOf("type" to "key", "key" to shortcut, "ctrl" to "1"))
+                label == "PC→폰" -> copyFromPc()
+                label == "폰→PC" -> copyToPc()
+                else -> pressKey(when (label) { "⌫" -> "BACKSPACE"; "↵" -> "ENTER"; "←" -> "LEFT"; "↑" -> "UP"; "↓" -> "DOWN"; "→" -> "RIGHT"; "PG↑" -> "PAGEUP"; "PG↓" -> "PAGEDOWN"; else -> label.uppercase() })
+            }
+        }
+        if (label == "⌫" || label == "↵") button.textSize = 18f else button.shrinkToFit()
+        button.contentDescription = when (label) {
+            "PC→폰" -> "PC에서 복사한 글을 폰 클립보드로 가져오기"
+            "폰→PC" -> "폰에서 복사한 글을 PC 클립보드로 보내기"
+            "취소" -> "실행 취소 (Ctrl+Z)"
+            "⌫" -> "PC에서 한 글자 지우기"
+            "↵" -> "Enter"
+            else -> label
+        }
+        if (modifier != null) modifierButtons[modifier] = button
+        return button
+    }
+    private fun buildMoreKeys() {
+        val lines = if (landscape) listOf(
+            listOf("TAB", "Ctrl", "Alt", "Shift", "Win", "취소", "잘라내기", "전체선택", "Delete"),
+            listOf("←", "↑", "↓", "→", "PG↑", "PG↓", "Home", "End", "PC→폰", "폰→PC"))
+        else listOf(listOf("←", "↑", "↓", "→", "PG↑", "PG↓"), listOf("잘라내기", "전체선택", "Delete", "Home", "End"))
+        moreKeys = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; tag = "moreKeys"; visibility = View.GONE }
+        lines.forEachIndexed { lineIndex, labels ->
+            val line = row()
+            val views = labels.map { keyButton(it) as View }.toMutableList()
+            if (landscape && lineIndex == 0) views += fullscreenButton
+            views.forEachIndexed { index, view -> line.addView(view, LinearLayout.LayoutParams(0, dp(38), 1f).apply { if (index > 0) leftMargin = dp(5) }) }
+            moreKeys.addView(line, LinearLayout.LayoutParams(match, dp(38)).apply { if (landscape) { if (lineIndex > 0) topMargin = dp(5) } else bottomMargin = dp(6) })
+        }
+        moreButton = tile(if (landscape) "키 더보기" else "더보기", muted, keyBg, -1, 36) { showMoreKeys(moreKeys.visibility != View.VISIBLE) }.apply {
+            tag = "moreButton"; contentDescription = "키 더보기"
+            shrinkToFit()
+        }
+    }
+    private fun showMoreKeys(show: Boolean) {
+        moreKeys.visibility = if (show) View.VISIBLE else View.GONE
+        moreButton.background = round(if (show) gold else keyBg, 9)
+        moreButton.setTextColor(if (show) navy else muted)
+    }
+    private fun buildComposer(): View {
+        typed = entry("여기에 입력", false).apply {
+            setSingleLine(false); inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            maxLines = 3; imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setPadding(dp(10), dp(6), dp(34), dp(6)); showSoftInputOnFocus = true
+            tag = "phoneInput"
+            setOnFocusChangeListener { _, focused -> if (focused) setMouseExpanded(false) }
+            setOnClickListener { setMouseExpanded(false) }
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) { }
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { }
+                override fun afterTextChanged(s: android.text.Editable?) { clearDraftButton.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE }
+            })
+        }
+        clearDraftButton = tile("✕", muted, Color.TRANSPARENT, 34, 46) { typed.text.clear() }.apply { visibility = View.GONE; contentDescription = "입력창 비우기" }
+        val field = FrameLayout(this)
+        field.addView(typed, FrameLayout.LayoutParams(match, match))
+        field.addView(clearDraftButton, FrameLayout.LayoutParams(dp(34), match, Gravity.END))
+        mouseToggleButton = tile("", white, keyBg, 44, 46) { toggleMouse() }.apply { icon(R.drawable.ic_mouse); tag = "mouseToggle"; visibility = View.GONE; contentDescription = "입력 마치고 마우스로 돌아가기" }
+        return row().apply {
+            tag = "composer"
+            addView(mouseToggleButton, LinearLayout.LayoutParams(dp(44), dp(46)).apply { rightMargin = dp(5) })
+            addView(field, LinearLayout.LayoutParams(0, dp(46), 1f))
+            addView(keyButton("⌫"), LinearLayout.LayoutParams(dp(42), dp(46)).apply { leftMargin = dp(5) })
+            addView(keyButton("↵"), LinearLayout.LayoutParams(dp(42), dp(46)).apply { leftMargin = dp(5) })
+            addView(tile("전송", navy, gold, 54, 46) { sendTyped() }.apply { textSize = 13f }, LinearLayout.LayoutParams(dp(54), dp(46)).apply { leftMargin = dp(5) })
+            layoutParams = LinearLayout.LayoutParams(match, dp(46))
+        }
+    }
+    private fun startTyping() {
+        setMouseExpanded(false)
+        typed.requestFocus()
+        typed.post { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(typed, 0) }
+    }
+
     private fun updateMetrics(metrics: LiveMetrics) {
         if (!connected) return
-        val input = if (controlling) metrics.inputState else "보기 전용"
-        status.text = "${if (controlling) "●" else "○"} ${metrics.fps.toInt()} FPS · 왕복 ${metrics.rttMs}ms · $input"
-        metricsDetail.text = "표시 ${"%.1f".format(metrics.fps)} FPS · 수신 ${"%.1f".format(metrics.mbps)}Mbps\n" +
+        // Normal states stay out of the way; only a problem or view-only mode is spelled out.
+        val input = if (!controlling) " · 보기 전용" else if (metrics.inputState in listOf("대기", "정상")) "" else " · ${metrics.inputState}"
+        status.text = "${if (controlling) "●" else "○"} ${metrics.fps.toInt()} FPS · ${metrics.rttMs}ms$input"
+        metricsDetail.text = "표시 ${"%.1f".format(metrics.fps)} FPS · 수신 ${"%.1f".format(metrics.mbps)}Mbps (한도 ${metrics.limitMbps}) · ${metrics.codec}\n" +
+            "영상 밀림 ${metrics.lagMs}ms · "  +
             "네트워크 왕복 ${metrics.rttMs}ms · 입력 응답 ${metrics.inputMs}ms · 앱 내 디코드 ${metrics.decodeMs}ms\n" +
             "동시 시청 ${metrics.viewers}대 · 소리 ${metrics.audioState}\n" +
             if (controlling) "이 기기가 조작 중" else "보기 전용 · 조작 중인 기기: $controllerLabel"
@@ -329,6 +367,14 @@ class MainActivity : Activity() {
         choice("전송 상한", bandwidth.map { "$it Mbps" }, bandwidth.indexOf(prefs.getInt("mbps", 40))) {
             prefs.edit().putInt("mbps", bandwidth[it]).apply(); client.refreshVideoProfile()
         }
+        config.addView(CheckBox(this).apply {
+            text = "자동 화질 조절 (느린 인터넷에서 끊김 줄이기)"; setTextColor(white); isChecked = prefs.getBoolean("autoBitrate", true)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("autoBitrate", on).apply(); client.restartVideo() }
+        })
+        config.addView(CheckBox(this).apply {
+            text = "HEVC 사용 (지원하는 기기에서 데이터 절약)"; setTextColor(white); isChecked = prefs.getBoolean("hevc", true)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("hevc", on).apply(); client.restartVideo() }
+        })
         val sensitivityLabel = text("마우스 감도: ${prefs.getFloat("sensitivity", 2.1f)}", 12f, muted)
         config.addView(sensitivityLabel)
         config.addView(SeekBar(this).apply {
@@ -361,6 +407,8 @@ class MainActivity : Activity() {
         metricsDetail = text("연결하면 실제 FPS · 왕복 지연 · 입력 상태가 표시됩니다", 11f, muted)
         config.addView(metricsDetail, bottomMargin(8))
         config.addView(tile("조작권 가져오기", white, keyBg, -1, 44) { client.claimControl() }, stacked(44, 8))
+        config.addView(tile("영상 다시 표시", white, keyBg, -1, 44) { client.restartVideo(); settingsOverlay.visibility = View.GONE }, stacked(44, 8))
+        config.addView(tile("진단 기록 공유", muted, keyBg, -1, 44) { shareDiagnostics() }, stacked(44, 8))
         config.addView(tile("앱 ${BuildConfig.VERSION_NAME} · 업데이트 확인", muted, keyBg, -1, 44) { checkForUpdates(true) }, stacked(44, 0))
     }
     private fun checkForUpdates(manual: Boolean) {
@@ -438,10 +486,10 @@ class MainActivity : Activity() {
         mouseExpanded = expanded
         if (!::workspace.isInitialized) return
         if (!expanded) { trackpad.cancelDrag(); scrollStrip.cancelTouch() }
-        controlScroll.visibility = if (expanded) View.VISIBLE else View.GONE
-        mouseToggleButton.text = if (expanded) "접기" else "펼치기"
-        shortcutStrip.visibility = if (compactLandscape && !expanded) View.GONE else View.VISIBLE
-        workspace.controlHeightDp = if (expanded) { if (compactLandscape) 280 else 228 } else 132
+        showMoreKeys(false)
+        if (!landscape) mousePane.visibility = if (expanded) View.VISIBLE else View.GONE
+        mouseToggleButton.visibility = if (expanded) View.GONE else View.VISIBLE
+        workspace.typing = !expanded
     }
 
     private fun toggleMouse() {
@@ -454,9 +502,57 @@ class MainActivity : Activity() {
         setMouseExpanded(expanded)
     }
 
+    private val clipboard get() = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    private fun copyFromPc() = client.readClipboard { text, error ->
+        if (error != null) toast(error)
+        else if (text.isNullOrEmpty()) toast("PC에 복사한 글이 없습니다")
+        else try {
+            val clip = android.content.ClipData.newPlainText("PocketCoder", text)
+            // It may be a password: keep it out of the Android clipboard preview.
+            clip.description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+            clipboard.setPrimaryClip(clip)
+            toast("PC에서 복사한 글을 가져왔습니다 (${text.length}자)")
+        } catch (_: RuntimeException) { toast("글이 너무 길어 폰에 복사하지 못했습니다") }
+    }
+    private fun copyToPc() {
+        val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        if (text.isNullOrEmpty()) { toast("폰에 복사한 글이 없습니다"); return }
+        client.writeClipboard(text) { _, error -> toast(error ?: "PC 클립보드에 넣었습니다 · Ctrl+V로 붙여넣기") }
+    }
+    private fun shareDiagnostics() {
+        val text = diagnostics.recent()
+        if (text.isEmpty()) { toast("아직 기록이 없습니다"); return }
+        startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND)
+            .setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, text), "진단 기록 공유"))
+    }
+
+    private val physicalKeyboard get() = resources.configuration.let {
+        it.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY && it.hardKeyboardHidden == android.content.res.Configuration.HARDKEYBOARDHIDDEN_NO
+    }
+    /** With a real keyboard attached, touching the PC screen means "type there", not in the phone's text box. */
+    private fun returnKeyboardToPc() {
+        if (physicalKeyboard && typed.isFocused) { typed.clearFocus(); window.decorView.findViewWithTag<View>("appRoot").requestFocus() }
+    }
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        val physical = event.deviceId != android.view.KeyCharacterMap.VIRTUAL_KEYBOARD && event.device?.isVirtual == false &&
+            event.device?.keyboardType == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC
+        if (physical && event.action != android.view.KeyEvent.ACTION_MULTIPLE) {
+            val capture = connected && controlling && settingsOverlay.visibility != View.VISIBLE && currentFocus !is EditText
+            if (hardwareKeys.handle(event.keyCode, event.action == android.view.KeyEvent.ACTION_DOWN, capture)) return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) hardwareKeys.releaseAll()
+    }
+
     private fun toggleExpanded() {
         workspace.expanded = !workspace.expanded
-        fullscreenButton.text = if (workspace.expanded) "복귀" else "전체"
+        showMoreKeys(false)
+        fullscreenButton.icon(if (workspace.expanded) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen)
+        restoreButton.visibility = if (landscape && workspace.expanded) View.VISIBLE else View.GONE
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(typed.windowToken, 0)
     }
 
@@ -476,7 +572,10 @@ class MainActivity : Activity() {
         status.text = (if (isOnline) "●  " else "○  ") + message
         status.setTextColor(if (isOnline) gold else muted)
         connectButton.text = if (isOnline) "연결 해제" else "PC 연결"
-        headerButton.text = if (isOnline) "설정" else "연결"
+        headerButton.text = if (isOnline) "" else "연결"
+        headerButton.icon(if (isOnline) R.drawable.ic_settings else null)
+        headerButton.background = round(if (isOnline) keyBg else gold, 9)
+        if (!isOnline) controlButton.visibility = View.GONE
         if (isOnline && !wasConnected) settingsOverlay.visibility = View.GONE
     }
 
@@ -514,11 +613,14 @@ class MainActivity : Activity() {
 
     private fun updateMonitors(count: Int, selected: Int) {
         monitorRow.removeAllViews()
-        for (index in 0 until count.coerceIn(1, 16)) {
-            monitorRow.addView(tile("모니터 ${index + 1}", if (index == selected) navy else white,
-                if (index == selected) gold else keyBg, 86, 34) { client.selectDisplay(index) },
-                LinearLayout.LayoutParams(dp(86), dp(34)).apply { rightMargin = dp(4) })
+        val total = count.coerceIn(1, 16)
+        for (index in 0 until total) {
+            val button = tile(if (landscape) "모니터 ${index + 1}" else "${index + 1}", if (index == selected) navy else white,
+                if (index == selected) gold else keyBg, 40, 36) { client.selectDisplay(index) }.apply { contentDescription = "모니터 ${index + 1}"; minimumHeight = dp(34) }
+            monitorRow.addView(button, if (landscape) LinearLayout.LayoutParams(match, 0, 1f).apply { if (index > 0) topMargin = dp(5) }
+                else LinearLayout.LayoutParams(dp(40), dp(36)).apply { rightMargin = dp(5) })
         }
+        if (landscape) (monitorRow.layoutParams as? LinearLayout.LayoutParams)?.let { it.weight = total.toFloat(); monitorRow.layoutParams = it }
     }
 
     private fun entry(hint: String, password: Boolean): EditText = EditText(this).apply {
@@ -546,6 +648,19 @@ class MainActivity : Activity() {
             setOnClickListener { click() }
         }
 
+    /** Single-line mode disables auto-sizing, so limit the lines instead. */
+    private fun TextView.shrinkToFit() {
+        setSingleLine(false); maxLines = 1; ellipsize = null
+        setAutoSizeTextTypeUniformWithConfiguration(8, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+    }
+
+    private fun TextView.icon(drawable: Int?) {
+        // A centered single-line TextView scrolls its content, which would push the icon out of sight.
+        setSingleLine(false); maxLines = 1
+        foreground = drawable?.let { getDrawable(it)?.mutate()?.apply { setTint(white) } }
+        foregroundGravity = Gravity.CENTER
+    }
+
     private fun text(s: String, sp: Float, color: Int, bold: Boolean = false): TextView = TextView(this).apply {
         text = s
         textSize = sp
@@ -558,7 +673,7 @@ class MainActivity : Activity() {
         cornerRadius = dp(radiusDp).toFloat()
     }
 
-    private fun row(): LinearLayout = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    private fun row(): LinearLayout = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; isBaselineAligned = false }
     /** Fixed-height params with a bottom gap; bottomMargin() alone would collapse buttons/inputs to wrap_content. */
     private fun stacked(heightDp: Int, bottom: Int) = LinearLayout.LayoutParams(match, dp(heightDp)).apply { bottomMargin = dp(bottom) }
     private fun bottomMargin(n: Int) = LinearLayout.LayoutParams(match, wrap).apply { bottomMargin = dp(n) }
@@ -578,6 +693,8 @@ class MainActivity : Activity() {
         when {
             settingsOverlay.visibility == View.VISIBLE -> settingsOverlay.visibility = View.GONE
             workspace.expanded -> toggleExpanded()
+            moreKeys.visibility == View.VISIBLE -> showMoreKeys(false)
+            !mouseExpanded -> toggleMouse()
             else -> super.onBackPressed()
         }
     }
@@ -591,6 +708,7 @@ class MainActivity : Activity() {
     override fun onStop() {
         trackpad.cancelDrag()
         scrollStrip.cancelTouch()
+        hardwareKeys.releaseAll()
         client.pause()
         super.onStop()
     }

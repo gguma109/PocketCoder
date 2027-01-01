@@ -35,6 +35,7 @@ class RemoteViewer : Form {
     Bitmap remoteCursor;int remoteHotX,remoteHotY,remoteX,remoteY;bool remoteCursorVisible;long cursorReceived;string cursorShape="";float cursorScale;
     uint rendererThread;
     bool switching; int controlEpoch; HttpWebRequest videoRequest;
+    readonly AdaptiveLimit adaptive=new AdaptiveLimit(60); long videoProgress; bool clipboardSupported;
     long revision=-1; Process player,audio; IntPtr keyboardHook,mouseHook; Hook keyboardProc,mouseProc; int mouseObserved,mouseForwarded; int diagnosticTick;
     [DllImport("user32.dll")]static extern bool SetProcessDPIAware();
     public static void EnableDpi(){SetProcessDPIAware();}
@@ -81,7 +82,8 @@ class RemoteViewer : Form {
         state.AutoSize=true;state.Padding=new Padding(FixedDpiLayout.Px(4),FixedDpiLayout.Px(10),FixedDpiLayout.Px(4),0);bar.Controls.Add(state);
         claim.Text="조작 시작 / 가져오기";claim.AutoSize=true;claim.MinimumSize=new Size(FixedDpiLayout.Px(145),FixedDpiLayout.Px(34));claim.Click+=async delegate{armed=true;await Control("claim");};bar.Controls.Add(claim);
         int count=Convert.ToInt32(health["displays"]);monitorCount=count;for(int i=0;i<count;i++){int index=i;Add("모니터 "+(i+1),async delegate{await SwitchDisplay(index);});}
-        Add("창 / 전체",delegate{full=!full;ApplyWindow();});Add("소리 켬 / 끔",delegate{sound=!sound;StopProcess(ref audio);if(sound)Task.Run((Action)AudioLoop);});Add("연결 종료",delegate{Close();});Add("단축키 설정",delegate{ShortcutSettings();});
+        Add("창 / 전체",delegate{full=!full;ApplyWindow();});Add("소리 켬 / 끔",delegate{sound=!sound;StopProcess(ref audio);if(sound)Task.Run((Action)AudioLoop);});Add("영상 다시 표시",delegate{RestartVideo("manual refresh");});Add("PC 복사 가져오기",async delegate{await CopyFromRemote();});Add("내 복사 보내기",async delegate{await CopyToRemote();});Add("연결 종료",delegate{Close();});
+        clipboardSupported=health.ContainsKey("clipboard")&&Convert.ToBoolean(health["clipboard"]);Add("단축키 설정",delegate{ShortcutSettings();});
         displayMode.Text=hardware?"표시: 기본":"표시: 호환";displayMode.AutoSize=true;displayMode.Height=FixedDpiLayout.Px(34);displayMode.Padding=new Padding(FixedDpiLayout.Px(6));
         displayMode.Click+=delegate{hardware=!hardware;Save("compatVideo",hardware?"false":"true");displayMode.Text=hardware?"표시: 기본":"표시: 호환";RestartVideo("display mode "+(hardware?"hardware":"compat"));};bar.Controls.Add(displayMode);
         display=Convert.ToInt32(health["display"]);revision=Convert.ToInt64(health["displayRevision"]);
@@ -92,14 +94,14 @@ class RemoteViewer : Form {
         keyboardProc=Keyboard;mouseProc=ObserveMouse;Shown+=async delegate{ApplyWindow();await Control("claim");joined=true;Task.Run((Action)InputLoop);Task.Run((Action)VideoLoop);Task.Run((Action)CursorLoop);Task.Run((Action)AudioLoop);timer.Start();};
         cursorTimer.Interval=16;cursorTimer.Tick+=delegate{UpdateLocalCursor();};cursorTimer.Start();
         resizeTimer.Interval=250;resizeTimer.Tick+=delegate{resizeTimer.Stop();if(joined&&!stopped&&videoWindow!=IntPtr.Zero){MoveWindow(videoWindow,0,0,canvas.Width,canvas.Height,true);ViewerLog("video resized to "+canvas.Width+"x"+canvas.Height+" (stream kept)");}};
-        timer.Interval=1000;timer.Tick+=async delegate{if(++diagnosticTick%5==0)ViewerLog("mouse observed="+mouseObserved+" forwarded="+mouseForwarded+" active="+ActiveInput+" armed="+armed);await Poll();};
+        timer.Interval=1000;timer.Tick+=async delegate{if(++diagnosticTick%5==0)ViewerLog("mouse observed="+mouseObserved+" forwarded="+mouseForwarded+" active="+ActiveInput+" armed="+armed);CheckVideoProgress();await Poll();};
         Deactivate+=delegate{BeginInvoke((Action)delegate{if(!ViewerForeground)SuspendInput();});};Activated+=delegate{if(mine&&armed)SetControl(true);};
         FormClosing+=delegate{stopped=true;mine=false;timer.Stop();resizeTimer.Stop();cursorTimer.Stop();cursorOverlay.Close();if(remoteCursor!=null)remoteCursor.Dispose();DetachRendererInput();Unhook();nativeCursor.Dispose();ReleaseHeld();wake.Set();lock(requestLock){foreach(var r in streams)r.Abort();}StopProcess(ref player);StopProcess(ref audio);try{ReadJson(host,"/control",Fields("release"));}catch{}};
     }
     void Add(string text,EventHandler click){var b=new Button{Text=text,Height=FixedDpiLayout.Px(34),AutoSize=true,Padding=new Padding(FixedDpiLayout.Px(6))};b.Click+=click;bar.Controls.Add(b);}
     void ApplyWindow(){FormBorderStyle=full?FormBorderStyle.None:FormBorderStyle.Sizable;WindowState=full?FormWindowState.Maximized:FormWindowState.Normal;}
     async Task Control(string action){int epoch=++controlEpoch;try{var s=await Task.Run(()=>ReadJson(host,"/control",Fields(action)));if(epoch==controlEpoch)SetControl(Convert.ToBoolean(s["mine"]));}catch(Exception e){state.Text=e.Message;SuspendInput();}}
-    static void ViewerLog(string message){try{string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PocketCoder","logs");Directory.CreateDirectory(folder);File.AppendAllText(Path.Combine(folder,"viewer.log"),DateTime.UtcNow.ToString("o")+" "+message+Environment.NewLine);}catch{}}
+    static void ViewerLog(string message){try{string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PocketCoder","logs");Directory.CreateDirectory(folder);string log=Path.Combine(folder,"viewer.log");var info=new FileInfo(log);if(info.Exists&&info.Length>5242880){string old=Path.Combine(folder,"viewer.previous.log");File.Delete(old);File.Move(log,old);}File.AppendAllText(log,DateTime.UtcNow.ToString("o")+" "+message+Environment.NewLine);}catch{}}
     void SetControl(bool value){
         if(mine!=value)ViewerLog(value?"control gained":"control lost");
         if(mine&&!value)SuspendInput();mine=value;
@@ -111,6 +113,17 @@ class RemoteViewer : Form {
     async Task Poll(){if(polling||stopped||!joined)return;polling=true;int epoch=controlEpoch,pollVideoGeneration=generation;try{var s=await Task.Run(()=>ReadJson(host,"/status?client="+client,null));if(epoch==controlEpoch)SetControl(Convert.ToBoolean(((Dictionary<string,object>)s["control"])["mine"]));
         if(switching||pollVideoGeneration!=generation)return;long next=Convert.ToInt64(s["displayRevision"]);display=Convert.ToInt32(s["display"]);if(next!=revision){revision=next;RestartVideo("server display revision changed (display "+display+")");}
     }catch{SetControl(false);state.Text="연결 확인 중…";}finally{polling=false;}}
+    // ffplay can stop reading while the network is fine. Writing to it then blocks forever, so look from outside.
+    void CheckVideoProgress(){long last=Interlocked.Read(ref videoProgress);if(last!=0&&player!=null&&(Stopwatch.GetTimestamp()-last)/Stopwatch.Frequency>=6){Interlocked.Exchange(ref videoProgress,0);RestartVideo("no video progress for 6 s");}}
+    static byte[] RemoteClipboard(string host,string client,string text){
+        var r=(HttpWebRequest)WebRequest.Create("http://"+host+"/clipboard?client="+client);r.Proxy=null;r.AllowAutoRedirect=false;r.Timeout=8000;r.ReadWriteTimeout=8000;
+        if(text!=null){var data=Encoding.UTF8.GetBytes(text);if(data.Length>1048576)throw new Exception("복사한 글이 너무 깁니다 (최대 1MB)");r.Method="POST";r.ContentType="text/plain; charset=utf-8";r.ContentLength=data.Length;using(var output=r.GetRequestStream())output.Write(data,0,data.Length);}
+        try{using(var response=r.GetResponse())using(var input=response.GetResponseStream())using(var all=new MemoryStream()){input.CopyTo(all);return all.ToArray();}}
+        catch(WebException e){var reply=e.Response as HttpWebResponse;if(reply==null)throw;int code=(int)reply.StatusCode;reply.Close();throw new Exception(code==409?"먼저 조작권을 가져오세요":code==413?"복사한 글이 너무 깁니다 (최대 1MB)":"HTTP "+code);}
+    }
+    bool ClipboardReady(){if(!clipboardSupported)state.Text="원격 PC의 PocketCoder를 업데이트해야 쓸 수 있습니다";return clipboardSupported;}
+    async Task CopyFromRemote(){if(!ClipboardReady())return;try{var bytes=await Task.Run(()=>RemoteClipboard(host,client,null));string text=Encoding.UTF8.GetString(bytes);if(text.Length==0){state.Text="원격 PC에 복사한 글이 없습니다";return;}Clipboard.SetText(text);state.Text="원격 PC에서 복사한 글을 가져왔습니다 ("+text.Length+"자)";}catch(Exception e){state.Text="클립보드 실패: "+e.Message;}}
+    async Task CopyToRemote(){if(!ClipboardReady())return;try{string text=Clipboard.ContainsText()?Clipboard.GetText():"";if(text.Length==0){state.Text="이 PC에 복사한 글이 없습니다";return;}await Task.Run(()=>RemoteClipboard(host,client,text));state.Text="원격 PC 클립보드에 넣었습니다 · Ctrl+V로 붙여넣기";}catch(Exception e){state.Text="클립보드 실패: "+e.Message;}}
     void RestartVideo(string reason){ViewerLog("video restart: "+reason);cursorOverlay.Hide();cursorReceived=0;DetachRendererInput();Interlocked.Increment(ref generation);var request=videoRequest;if(request!=null)request.Abort();StopProcess(ref player);videoWindow=IntPtr.Zero;}
     async Task SwitchDisplay(int index){
         if(switching)return;switching=true;
@@ -251,12 +264,15 @@ class RemoteViewer : Form {
         int declared=Math.Min(240,Math.Max(120,fps*2));
         return (hardware?"-hwaccel d3d11va ":"")+"-loglevel error -noborder -x "+width+" -y "+height+" -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzeduration 0 -sync ext -framerate "+declared+" -f h264 -i pipe:0";
     }
-    void VideoLoop(){while(!stopped){HttpWebRequest r=null;Process p=null;int gen=generation;try{r=StreamRequest("/video?fps=60&quality=native&mbps=60&cursor=0&live=1");videoRequest=r;using(var response=r.GetResponse())using(var input=response.GetResponseStream()){
+    static long NowUs(){return (long)(Stopwatch.GetTimestamp()*1000000.0/Stopwatch.Frequency);}
+    void VideoLoop(){while(!stopped){HttpWebRequest r=null;Process p=null;int gen=generation;try{int limit=adaptive.Current;r=StreamRequest("/video?fps="+(limit<=6?30:60)+"&quality=native&mbps="+limit+"&cursor=0&live=1");videoRequest=r;using(var response=r.GetResponse())using(var input=response.GetResponseStream()){
         if(Int(input)!=0x50435631)throw new IOException("잘못된 영상 헤더");width=Int(input);height=Int(input);int fps=Int(input);if(width<1||width>16384||height<1||height>16384||fps<1||fps>240)throw new IOException("잘못된 영상 크기");
         Size target=Size.Empty;Invoke((Action)delegate{target=canvas.ClientSize;});p=Play(VideoPlayerArgs(hardware,target.Width,target.Height,fps));player=p;
         Process embedded=p;Task.Run(()=>{for(int i=0;i<100&&!stopped&&!embedded.HasExited;i++){embedded.Refresh();if(embedded.MainWindowHandle!=IntPtr.Zero){BeginInvoke((Action)delegate{if(stopped||embedded.HasExited||player!=embedded)return;DetachRendererInput();videoWindow=embedded.MainWindowHandle;uint rendererProcess;uint thread=GetWindowThreadProcessId(videoWindow,out rendererProcess);if(thread!=GetCurrentThreadId()&&AttachThreadInput(GetCurrentThreadId(),thread,true))rendererThread=thread;SetParent(videoWindow,canvas.Handle);SetWindowLong(videoWindow,-16,0x50000000);EnableWindow(videoWindow,false);MoveWindow(embedded.MainWindowHandle,0,0,canvas.Width,canvas.Height,true);SetWindowPos(embedded.MainWindowHandle,IntPtr.Zero,0,0,0,0,0x0013);Activate();canvas.Focus();});break;}Thread.Sleep(50);}});
-        while(!stopped&&gen==generation){int size=Int(input);Bytes(input,8);if(size<1||size>8388608)throw new IOException("영상 패킷 크기 오류");var b=Bytes(input,size);p.StandardInput.BaseStream.Write(b,0,b.Length);p.StandardInput.BaseStream.Flush();}
-    }}catch(Exception e){if(!stopped&&gen==generation)ViewerLog("video stream error: "+e.GetType().Name+" "+e.Message+(p!=null&&p.HasExited?" (player exit "+p.ExitCode+")":""));if(!stopped&&IsHandleCreated)BeginInvoke((Action)delegate{state.Text="영상 재연결: "+e.Message;});}finally{if(r!=null)Forget(r);if(p!=null){try{if(p.HasExited&&p.ExitCode!=0){ViewerLog("player exited "+p.ExitCode+" with "+(hardware?"hardware":"compat")+" decoding; switching to compat");hardware=false;if(IsHandleCreated&&!stopped)BeginInvoke((Action)delegate{displayMode.Text="표시: 호환";});}if(!p.HasExited)p.Kill();p.Dispose();}catch{}}if(player==p)player=null;if(videoRequest==r)videoRequest=null;}if(!stopped&&gen==generation)Thread.Sleep(300);}}
+        adaptive.Begin();Interlocked.Exchange(ref videoProgress,Stopwatch.GetTimestamp());
+        while(!stopped&&gen==generation){int size=Int(input);long sent=((long)Int(input)<<32)|(uint)Int(input);if(size<1||size>8388608)throw new IOException("영상 패킷 크기 오류");var b=Bytes(input,size);if(size>6){/* 6 bytes: keep-alive for a still desktop */p.StandardInput.BaseStream.Write(b,0,b.Length);p.StandardInput.BaseStream.Flush();}Interlocked.Exchange(ref videoProgress,Stopwatch.GetTimestamp());
+            if(adaptive.Packet(NowUs(),sent,size)){ViewerLog("bitrate "+limit+" -> "+adaptive.Current+" Mbps lag="+adaptive.LagMs+"ms");break;}}
+    }}catch(Exception e){if(!stopped&&gen==generation&&(e is WebException||e is IOException)&&!(p!=null&&p.HasExited))adaptive.Failed(NowUs());if(!stopped&&gen==generation)ViewerLog("video stream error: "+e.GetType().Name+" "+e.Message+(p!=null&&p.HasExited?" (player exit "+p.ExitCode+")":""));if(!stopped&&IsHandleCreated)BeginInvoke((Action)delegate{state.Text="영상 재연결: "+e.Message;});}finally{Interlocked.Exchange(ref videoProgress,0);if(r!=null)Forget(r);if(p!=null){try{if(p.HasExited&&p.ExitCode!=0&&gen==generation){ViewerLog("player exited "+p.ExitCode+" with "+(hardware?"hardware":"compat")+" decoding; switching to compat");hardware=false;if(IsHandleCreated&&!stopped)BeginInvoke((Action)delegate{displayMode.Text="표시: 호환";});}if(!p.HasExited)p.Kill();p.Dispose();}catch{}}if(player==p)player=null;if(videoRequest==r)videoRequest=null;}if(!stopped&&gen==generation)Thread.Sleep(300);}}
     // Cursor state never waits for H.264 encoding/decoding. Predictions do not move the OS mouse.
     void CursorLoop(){while(!stopped){try{
         int expectedGeneration=generation;string known=cursorShape;
@@ -299,7 +315,7 @@ class RemoteViewer : Form {
     protected override void OnResize(EventArgs e){base.OnResize(e);if(resizeTimer!=null&&joined&&!stopped){resizeTimer.Stop();resizeTimer.Start();}try{if(videoWindow!=IntPtr.Zero)MoveWindow(videoWindow,0,0,canvas.Width,canvas.Height,true);}catch{}}
     internal static void SelfTest(){
         foreach(int f in new[]{30,60,120}){string a=VideoPlayerArgs(true,1280,720,f);if(!a.Contains("-framerate "+Math.Min(240,Math.Max(120,f*2))+" -f h264")||a.IndexOf("-framerate")>a.IndexOf("-i pipe:0"))throw new Exception("Player must declare a frame rate above the stream rate before the input");}
-        InputSurface.CursorSelfTest();ScopedCursorVisibility.SelfTest();NativeRemoteCursor.SelfTest();if(ShortcutMonitor(50,new HashSet<int>{162,164},"Ctrl+Alt",4)!=1||ShortcutMonitor(50,new HashSet<int>{162},"Ctrl+Alt",4)!=-1||ShortcutMonitor(53,new HashSet<int>{162,164},"Ctrl+Alt",4)!=-1||ShortcutMonitor(49,new HashSet<int>{162,160},"Ctrl+Shift",2)!=0)throw new Exception("Monitor hotkey routing");InputTransportSelfTest();if(!EscapeChord(81,new HashSet<int>{162,164,160})||EscapeChord(81,new HashSet<int>{162,164})||EscapeChord(65,new HashSet<int>{162,164,160}))throw new Exception("Escape chord");if(ValidateAddress("100.64.0.1")!="100.64.0.1:8765")throw new Exception("Address");bool rejected=false;try{ValidateAddress("8.8.8.8");}catch{rejected=true;}if(!rejected)throw new Exception("Public address accepted");int x,y;if(MapPoint(new Point(10,10),new Size(1000,1000),1920,1080,out x,out y))throw new Exception("Letterbox");if(!MapPoint(new Point(500,500),new Size(1000,1000),1920,1080,out x,out y)||Math.Abs(x-5000)>20||Math.Abs(y-5000)>20)throw new Exception("Coordinates");using(var m=new MemoryStream(new byte[]{0x50,0x43,0x56,0x31})){if(Int(m)!=0x50435631)throw new Exception("Endian");}Console.WriteLine("PASS: viewer address / letterbox coordinates / wire header");}
+        AdaptiveLimit.SelfTest();InputSurface.CursorSelfTest();ScopedCursorVisibility.SelfTest();NativeRemoteCursor.SelfTest();if(ShortcutMonitor(50,new HashSet<int>{162,164},"Ctrl+Alt",4)!=1||ShortcutMonitor(50,new HashSet<int>{162},"Ctrl+Alt",4)!=-1||ShortcutMonitor(53,new HashSet<int>{162,164},"Ctrl+Alt",4)!=-1||ShortcutMonitor(49,new HashSet<int>{162,160},"Ctrl+Shift",2)!=0)throw new Exception("Monitor hotkey routing");InputTransportSelfTest();if(!EscapeChord(81,new HashSet<int>{162,164,160})||EscapeChord(81,new HashSet<int>{162,164})||EscapeChord(65,new HashSet<int>{162,164,160}))throw new Exception("Escape chord");if(ValidateAddress("100.64.0.1")!="100.64.0.1:8765")throw new Exception("Address");bool rejected=false;try{ValidateAddress("8.8.8.8");}catch{rejected=true;}if(!rejected)throw new Exception("Public address accepted");int x,y;if(MapPoint(new Point(10,10),new Size(1000,1000),1920,1080,out x,out y))throw new Exception("Letterbox");if(!MapPoint(new Point(500,500),new Size(1000,1000),1920,1080,out x,out y)||Math.Abs(x-5000)>20||Math.Abs(y-5000)>20)throw new Exception("Coordinates");using(var m=new MemoryStream(new byte[]{0x50,0x43,0x56,0x31})){if(Int(m)!=0x50435631)throw new Exception("Endian");}Console.WriteLine("PASS: viewer address / letterbox coordinates / wire header");}
     delegate IntPtr Hook(int code,IntPtr message,IntPtr data);
     [StructLayout(LayoutKind.Sequential)]struct MouseData{public Point point;public uint mouseData,flags,time;public UIntPtr extra;}
     [DllImport("user32.dll",SetLastError=true)]static extern IntPtr SetWindowsHookEx(int id,Hook callback,IntPtr module,uint thread);
@@ -478,5 +494,39 @@ internal sealed class NativeRemoteCursor : IDisposable {
                 finally{if(info.mask!=IntPtr.Zero)DeleteObject(info.mask);if(info.color!=IntPtr.Zero)DeleteObject(info.color);}
             }
         }
+    }
+}
+
+// Same rules as shared AdaptiveBitrate.kt: queueing delay on the link decides the bitrate limit. Times are microseconds.
+class AdaptiveLimit {
+    static readonly int[] Levels={80,60,40,25,15,10,6,3};
+    readonly int cap;volatile int current;long started=-1,baseline=long.MaxValue,lateSince=-1,cleanSince=-1,lastUp=-1,upWait=20000000,windowStart=-1,windowBytes;double rate,peak;
+    public AdaptiveLimit(int cap){this.cap=cap;current=cap;}
+    public int Current{get{return current;}}
+    public long LagMs{get;private set;}
+    public void Begin(){started=-1;baseline=long.MaxValue;lateSince=cleanSince=windowStart=-1;windowBytes=0;rate=peak=0;LagMs=0;}
+    public bool Packet(long arrival,long sent,int bytes){
+        if(started<0){started=cleanSince=windowStart=arrival;}
+        baseline=Math.Min(baseline,arrival-sent);long lag=arrival-sent-baseline;LagMs=lag/1000;windowBytes+=bytes;
+        if(arrival-windowStart>=500000){rate=windowBytes*8.0/(arrival-windowStart);peak=Math.Max(peak,rate);windowStart=arrival;windowBytes=0;}
+        if(arrival-started<2000000){cleanSince=arrival;return false;}
+        if(lag>350000){cleanSince=arrival;if(lateSince<0)lateSince=arrival;return arrival-lateSince>=600000&&Lower(arrival,rate*.8);}
+        lateSince=-1;if(lag>120000){cleanSince=arrival;return false;}
+        if(current<cap&&arrival-cleanSince>=upWait&&peak>=current*.4){int next=cap;foreach(int level in Levels)if(level>current&&level<=cap)next=level;current=next;lastUp=arrival;return true;}
+        return false;
+    }
+    public void Failed(long now){if(started>=0)Lower(now,current-1);}
+    bool Lower(long now,double target){
+        int next=Levels[Levels.Length-1];foreach(int level in Levels)if(level<current&&level<=target){next=level;break;}
+        if(next>=current)return false;
+        upWait=lastUp>=0&&now-lastUp<40000000?Math.Min(upWait*2,300000000):20000000;current=next;return true;
+    }
+    internal static void SelfTest(){
+        var limit=new AdaptiveLimit(60);long t=0;limit.Begin();
+        for(int i=0;i<300;i++){t+=16667;if(limit.Packet(t,t,60000))throw new Exception("Lowered on a clean link");}
+        long late=0;bool lowered=false;for(int i=0;i<120&&!lowered;i++){t+=33333;late+=16667;lowered=limit.Packet(t,t-late,60000);}
+        if(!lowered||limit.Current!=10)throw new Exception("Congested limit "+limit.Current);
+        limit.Begin();bool raised=false;for(int i=0;i<1500&&!raised;i++){t+=16667;raised=limit.Packet(t,t,15000);}
+        if(!raised||limit.Current!=15)throw new Exception("Recovered limit "+limit.Current);
     }
 }

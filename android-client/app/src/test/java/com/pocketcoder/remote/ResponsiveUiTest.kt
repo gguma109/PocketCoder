@@ -58,7 +58,8 @@ class ResponsiveUiTest {
             val screen = decor.findViewWithTag<RemoteScreenView>("remoteScreen")
             seedScreen(screen)
             val pad = descendants(decor).filterIsInstance<TrackPadView>().single()
-            assertEquals((100 * pad.resources.displayMetrics.density).toInt(), pad.height)
+            assertTrue("The pad gets the space the picture does not need", pad.height >= 200 * pad.resources.displayMetrics.density)
+            assertEquals("No empty bands around a 16:9 picture", screen.width * 9 / 16f, screen.height.toFloat(), 2f)
             val padBounds = Rect(); assertTrue(pad.getGlobalVisibleRect(padBounds))
             assertEquals("Entire compact trackpad must fit", pad.height, padBounds.height())
             checkCompactMouse(decor)
@@ -77,7 +78,7 @@ class ResponsiveUiTest {
             var parent = screen.parent
             while (parent is View) { assertFalse(parent is ScrollView); parent = parent.parent }
             save(decor, "s25-ime-window")
-            button(decor, "전체").performClick()
+            descendants(decor).single { it.contentDescription == "PC 화면만 크게 보기" }.performClick()
             measure(decor, 360, 780)
             assertTrue(screen.height > originalHeight)
             save(decor, "s25-expanded")
@@ -85,33 +86,93 @@ class ResponsiveUiTest {
     }
     @Test
     @Config(qualifiers = "w780dp-h360dp-land-xhdpi")
-    fun landscapeHasVideoBesideControlsAndSmallWindowsStillKeepVideo() {
+    fun landscapePutsThumbRailsBesideAFullHeightVideo() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         try {
             val decor = controller.get().window.decorView
             measure(decor, 780, 360)
+            val density = decor.resources.displayMetrics.density
+            val workspace = decor.findViewWithTag<View>("workspace")
             val screen = decor.findViewWithTag<RemoteScreenView>("remoteScreen")
+            val left = decor.findViewWithTag<View>("leftRail"); val right = decor.findViewWithTag<View>("mouseControls")
             val deck = decor.findViewWithTag<View>("controlDeck")
             seedScreen(screen)
-            assertTrue(deck.left >= screen.right)
-            assertEquals("Landscape controls use 30 percent", (decor.findViewWithTag<View>("workspace").width * .30f).toInt(), deck.width)
-            assertTrue(screen.width > deck.width)
-            assertEquals(screen.height, deck.height)
-            checkCompactMouse(decor)
+            assertEquals(workspace.height, screen.height)
+            assertEquals(left.right, screen.left); assertEquals(screen.right, right.left)
+            assertTrue("Video keeps most of the width", screen.width >= workspace.width * .74f)
+            assertEquals(View.GONE, deck.visibility)
+            val leftButtons = descendants(left).filterIsInstance<TextView>()
+            for (view in leftButtons + listOf<View>(decor.findViewWithTag<View>("mouseScroll"), decor.findViewWithTag<View>("mouseDrag"), button(decor, "좌클릭"), button(decor, "우클릭"))) {
+                val bounds = Rect(); assertTrue(view.getGlobalVisibleRect(bounds))
+                assertEquals("Rail button must not be clipped: ${view.contentDescription}", view.height, bounds.height())
+                assertTrue("Rail button must be easy to hit", view.height >= 34 * density)
+            }
             save(decor, "s25-landscape")
+            decor.findViewWithTag<View>("moreButton").performClick()
+            measure(decor, 780, 360)
+            val more = Rect(); assertTrue(decor.findViewWithTag<View>("moreKeys").getGlobalVisibleRect(more))
+            assertTrue(descendants(decor.findViewWithTag("moreKeys")).filterIsInstance<TextView>().all { it.width >= 40 * density })
+            save(decor, "landscape-more")
+            decor.findViewWithTag<View>("openInput").performClick()
+            measure(decor, 780, 220) // Available window after the IME opens.
             val typed = decor.findViewWithTag<android.widget.EditText>("phoneInput")
-            assertTrue("Landscape input must use the full narrow panel", typed.width >= deck.width * .85f)
-            typed.requestFocus(); typed.performClick()
-            measure(decor, 780, 220)
-            assertTrue(screen.height > 0)
+            assertTrue(typed.hasFocus())
+            assertEquals(View.GONE, left.visibility)
+            assertEquals(workspace.width, screen.width)
+            assertTrue(screen.height >= 120 * density)
             val bounds = Rect(); assertTrue(typed.getGlobalVisibleRect(bounds))
             assertEquals(typed.height, bounds.height())
             save(decor, "landscape-ime-window")
-            measure(decor, 320, 600)
-            assertTrue(screen.height > 0)
-            assertTrue(screen.bottom <= deck.top)
-            save(decor, "compact-input")
+            controller.get().onBackPressed()
+            measure(decor, 780, 360)
+            assertEquals(View.VISIBLE, left.visibility); assertFalse(typed.hasFocus())
         } finally { controller.pause().stop().destroy() }
+    }
+    @Test fun moreKeysAndViewOnlyButtonAppearOnlyWhenNeeded() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val decor = controller.get().window.decorView
+            measure(decor, 360, 780)
+            seedScreen(decor.findViewWithTag("remoteScreen"))
+            assertEquals(View.GONE, decor.findViewWithTag<View>("mouseControl").visibility)
+            decor.findViewWithTag<View>("moreButton").performClick()
+            measure(decor, 360, 780)
+            checkCompactMouse(decor)
+            save(decor, "s25-more")
+            val icon = descendants(decor).single { it.contentDescription == "PC 화면만 크게 보기" }
+            val drawn = Bitmap.createBitmap(icon.width, icon.height, Bitmap.Config.ARGB_8888).also { icon.draw(Canvas(it)) }
+            val colors = (0 until drawn.width).flatMap { x -> (0 until drawn.height).map { y -> drawn.getPixel(x, y) } }
+            assertTrue("The icon must be drawn inside its button", colors.any { Color.red(it) > 200 })
+            decor.findViewWithTag<View>("moreButton").performClick()
+            assertEquals(View.GONE, decor.findViewWithTag<View>("moreKeys").visibility)
+        } finally { controller.pause().stop().destroy() }
+    }
+    @Test fun rubbingThePictureSteersWhileTapsPinchesAndTwoFingerSwipesStaySeparate() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val sent = mutableListOf<String>()
+        val view = RemoteScreenView(context) { _, _ -> sent += "tap" }
+        view.pad = TrackPadView(context, { _, _ -> sent += "move" }, { sent += "click" }, { sent += "wheel" }, { sent += if (it) "down" else "up" }).apply { tapClicks = false }
+        measure(view, 640, 360); seedScreen(view)
+        fun touch(action: Int, time: Long, vararg points: Pair<Float, Float>) {
+            val props = Array(points.size) { i -> MotionEvent.PointerProperties().apply { id = i; toolType = MotionEvent.TOOL_TYPE_FINGER } }
+            val coords = Array(points.size) { i -> MotionEvent.PointerCoords().apply { x = points[i].first; y = points[i].second; pressure = 1f; size = 1f } }
+            val e = MotionEvent.obtain(100, time, action, points.size, props, coords, 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0)
+            view.onTouchEvent(e); e.recycle()
+        }
+        val second = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        val secondUp = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        touch(MotionEvent.ACTION_DOWN, 100, 300f to 300f); touch(MotionEvent.ACTION_MOVE, 120, 400f to 300f); touch(MotionEvent.ACTION_UP, 140, 400f to 300f)
+        assertEquals(setOf("move"), sent.toSet()); sent.clear()
+        touch(MotionEvent.ACTION_DOWN, 200, 300f to 300f); touch(MotionEvent.ACTION_UP, 220, 300f to 300f)
+        assertEquals(listOf("tap"), sent); sent.clear()
+        touch(MotionEvent.ACTION_DOWN, 300, 300f to 200f); touch(second, 310, 300f to 200f, 500f to 200f)
+        for (i in 1..8) touch(MotionEvent.ACTION_MOVE, 310L + i * 10, 300f to 200f + i * 20, 500f to 200f + i * 20)
+        touch(secondUp, 400, 300f to 360f, 500f to 360f); touch(MotionEvent.ACTION_MOVE, 405, 340f to 360f); touch(MotionEvent.ACTION_UP, 410, 340f to 360f)
+        assertEquals(setOf("wheel"), sent.toSet()); assertEquals(1f, view.zoom); sent.clear()
+        touch(MotionEvent.ACTION_DOWN, 500, 600f to 300f); touch(second, 510, 600f to 300f, 700f to 300f)
+        for (i in 1..8) touch(MotionEvent.ACTION_MOVE, 510L + i * 10, 600f - i * 30 to 300f, 700f + i * 30 to 300f)
+        touch(secondUp, 600, 360f to 300f, 940f to 300f); touch(MotionEvent.ACTION_UP, 610, 360f to 300f)
+        assertTrue("Pinch zooms: ${view.zoom}", view.zoom > 1.2f); assertTrue("Pinch sends nothing to the PC: $sent", sent.isEmpty())
     }
     @Test
     @Config(qualifiers = "w800dp-h1280dp-port-xhdpi")
@@ -149,9 +210,8 @@ class ResponsiveUiTest {
         val pad = decor.findViewWithTag<TrackPadView>("mouseTrackpad")
         val scroll = decor.findViewWithTag<ScrollStripView>("mouseScroll")
         val drag = decor.findViewWithTag<TextView>("mouseDrag")
-        val control = decor.findViewWithTag<TextView>("mouseControl")
         val padRect = Rect(); assertTrue(pad.getGlobalVisibleRect(padRect))
-        for (view in listOf(scroll, drag, control, button(decor, "좌클릭"), button(decor, "우클릭"))) {
+        for (view in listOf(scroll, drag, button(decor, "좌클릭"), button(decor, "우클릭"))) {
             val bounds = Rect(); assertTrue(view.getGlobalVisibleRect(bounds))
             assertEquals("Mouse control must not be clipped", view.height, bounds.height())
             assertTrue("Actions must be beside or below the pad", bounds.left >= padRect.right || bounds.top >= padRect.bottom)

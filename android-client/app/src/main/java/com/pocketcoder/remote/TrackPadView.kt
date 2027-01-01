@@ -22,6 +22,8 @@ class TrackPadView(
     var sensitivity = 2.1f
     var acceleration = false
     var dragMode = false
+    /** Off when the PC picture itself is the pad: a tap there clicks the touched spot instead. */
+    var tapClicks = true
     private var dragging = false
     private var previousTime = 0L
     fun cancelDrag() { if (dragging) { dragging = false; onButton(false) } }
@@ -43,16 +45,17 @@ class TrackPadView(
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 2f
         canvas.drawRoundRect(1f, 1f, w-1, h-1, 25f, 25f, paint)
-        val compact = h < 88 * resources.displayMetrics.density
-        val centerY = if (compact) h * .40f else h / 2
-        canvas.drawCircle(w/2, centerY, minOf(w, h) * if (compact) .22f else .24f, paint)
         paint.style = Paint.Style.FILL
-        paint.color = Color.rgb(244, 187, 86)
-        canvas.drawCircle(w/2, centerY, minOf(w, h)*0.065f, paint)
         paint.color = Color.rgb(158, 171, 192)
-        paint.textSize = 11 * resources.displayMetrics.density
         paint.textAlign = Paint.Align.CENTER
-        canvas.drawText("마우스 이동", w/2, h - 12 * resources.displayMetrics.density, paint)
+        val density = resources.displayMetrics.density
+        paint.textSize = 12 * density
+        val roomy = h > 72 * density
+        canvas.drawText("마우스 이동", w / 2, h / 2 + (if (roomy) -4 else 4) * density, paint)
+        if (roomy) {
+            paint.textSize = 11 * density
+            canvas.drawText("탭 = 클릭 · 길게 = 우클릭 · 두 손가락 = 스크롤", w / 2, h / 2 + 15 * density, paint)
+        }
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -93,7 +96,7 @@ class TrackPadView(
                 parent?.requestDisallowInterceptTouchEvent(false)
                 val wasDragging = dragging
                 cancelDrag()
-                if (!wasDragging && !moved && !dual && abs(e.x - startX) < 15 && abs(e.y - startY) < 15) {
+                if (tapClicks && !wasDragging && !moved && !dual && abs(e.x - startX) < 15 && abs(e.y - startY) < 15) {
                     // Each tap sends one click; the desktop detects a double tap as two clicks.
                     onClick(if (SystemClock.uptimeMillis() - timeDown > 510) "right" else "left")
                     performClick()

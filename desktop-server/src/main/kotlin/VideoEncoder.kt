@@ -6,10 +6,12 @@ import java.util.concurrent.TimeUnit
 /** Fixed FFmpeg screen-encoder commands only. No shell and no remotely supplied arguments. */
 internal class VideoEncoder(private val executable: String, val codec: String, requestedFps: Int = 60,
     private val outputs: Map<Rectangle, DxgiOutput> = emptyMap(), private val profile: VideoProfile = VideoProfile(requestedFps),
-    private val gfxCapture: Boolean = false) {
+    private val gfxCapture: Boolean = false, val hevc: Boolean = false) {
+    val videoCodec = VideoCodec.of(profile.codec)
     val fps = if (codec == "h264_nvenc" && outputs.isNotEmpty()) requestedFps else 30
-    fun forFps(requested: Int) = VideoEncoder(executable, codec, minOf(fps, requested), outputs, profile.copy(fps = minOf(fps, requested)), gfxCapture)
-    fun forProfile(requested: VideoProfile) = VideoEncoder(executable, codec, minOf(fps, requested.fps), outputs, requested.copy(fps = minOf(fps, requested.fps)), gfxCapture)
+    fun forFps(requested: Int) = VideoEncoder(executable, codec, minOf(fps, requested), outputs, profile.copy(fps = minOf(fps, requested)), gfxCapture, hevc)
+    fun forProfile(requested: VideoProfile) = VideoEncoder(executable, codec, minOf(fps, requested.fps), outputs,
+        requested.copy(fps = minOf(fps, requested.fps), codec = if (hevc) requested.codec else "h264"), gfxCapture, hevc)
     val capture = if (outputs.isNotEmpty()) "dxgi" else "gdi"
     fun dimensions(area: Rectangle): VideoHeader {
         require(area.width in 2..8192 && area.height in 2..8192) { "Unsupported display dimensions" }
@@ -53,16 +55,19 @@ internal class VideoEncoder(private val executable: String, val codec: String, r
             command += listOf("-f", "gdigrab", "-framerate", "$fps", "-draw_mouse", if (profile.drawCursor) "1" else "0", "-offset_x", "${area.x}", "-offset_y", "${area.y}",
                 "-video_size", "${area.width}x${area.height}", "-i", "desktop", "-vf", "scale=${size.width}:${size.height}", "-pix_fmt", "yuv420p")
         }
-        command += listOf("-an") + encodingOptions(codec, fps, profile)
-        command += listOf("-fps_mode", "passthrough", "-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "pipe:1")
+        command += listOf("-an") + encodingOptions(if (profile.codec == "hevc") "hevc_nvenc" else codec, fps, profile)
+        command += listOf("-fps_mode", "passthrough", "-bsf:v", "${profile.codec}_metadata=aud=insert", "-flush_packets", "1", "-f", profile.codec, "pipe:1")
         return command
     }
     companion object {
+        // A full picture every second leaves nothing for motion on a mobile link, and a 50 ms budget blurs it.
+        private fun keySeconds(mbps: Int) = when { mbps <= 6 -> 3; mbps <= 15 -> 2; else -> 1 }
+        private fun bufferMs(mbps: Int) = when { mbps <= 6 -> 250; mbps <= 15 -> 120; else -> 50 }
         private fun encodingOptions(codec: String, fps: Int, profile: VideoProfile = VideoProfile(fps)): List<String> =
-            listOf("-c:v", codec) + if (codec == "h264_nvenc") {
-                listOf("-profile:v", "high", "-preset", "p4", "-tune", "ull", "-rc", "vbr", "-cq", "${profile.cq}", "-rc-lookahead", "0", "-delay", "0", "-b:v", "${profile.mbps * 650}k", "-maxrate", "${profile.mbps * 1000}k", "-bufsize", "${profile.mbps * 50}k", "-g", "$fps", "-bf", "0")
+            listOf("-c:v", codec) + if (codec == "h264_nvenc" || codec == "hevc_nvenc") {
+                listOf("-profile:v", if (codec == "hevc_nvenc") "main" else "high", "-preset", "p4", "-tune", "ull", "-rc", "vbr", "-cq", "${profile.cq}", "-rc-lookahead", "0", "-delay", "0", "-b:v", "${profile.mbps * 650}k", "-maxrate", "${profile.mbps * 1000}k", "-bufsize", "${profile.mbps * bufferMs(profile.mbps)}k", "-g", "${fps * keySeconds(profile.mbps)}", "-bf", "0")
             } else if (codec == "libx264") {
-                listOf("-preset", "veryfast", "-tune", "zerolatency", "-crf", "${profile.cq}", "-maxrate", "${profile.mbps * 1000}k", "-bufsize", "${profile.mbps * 50}k", "-g", "30", "-bf", "0")
+                listOf("-preset", "veryfast", "-tune", "zerolatency", "-crf", "${profile.cq}", "-maxrate", "${profile.mbps * 1000}k", "-bufsize", "${profile.mbps * bufferMs(profile.mbps)}k", "-g", "${30 * keySeconds(profile.mbps)}", "-bf", "0")
             } else {
                 listOf("-b:v", "${profile.mbps * 650}k", "-g", "$fps", "-bf", "0")
             }
@@ -82,12 +87,19 @@ internal class VideoEncoder(private val executable: String, val codec: String, r
                             java.util.concurrent.CompletableFuture.supplyAsync { scale.inputStream.use { it.readNBytes(16384).toString(Charsets.UTF_8) } }.get(3, TimeUnit.SECONDS)
                         } catch (_: Exception) { "" } finally { scale.destroyForcibly() }
                         val displays = if (codec == "h264_nvenc" && help.contains("Desktop Duplication")) dxgiDisplays() else emptyMap()
-                        return VideoEncoder(executable, codec, requestedFps, displays, gfxCapture = displays.isNotEmpty() && gfxCaptureWorks(executable))
+                        return VideoEncoder(executable, codec, requestedFps, displays, gfxCapture = displays.isNotEmpty() && gfxCaptureWorks(executable),
+                            hevc = codec == "h264_nvenc" && hevcWorks(executable))
                     }
                 }
                 finally { probe.destroyForcibly() }
             }
             return null
+        }
+        private fun hevcWorks(executable: String): Boolean {
+            val probe = ProcessBuilder(listOf(executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=1280x720:rate=30", "-frames:v", "2") +
+                encodingOptions("hevc_nvenc", 30) + listOf("-bsf:v", "hevc_metadata=aud=insert", "-f", "null", "-"))
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+            return try { probe.waitFor(6, TimeUnit.SECONDS) && probe.exitValue() == 0 } catch (_: Exception) { false } finally { probe.destroyForcibly() }
         }
         /** One cursorless WGC frame from the first monitor; false on older Windows/FFmpeg or when capture is refused. */
         private fun gfxCaptureWorks(executable: String): Boolean {
@@ -112,6 +124,11 @@ internal class VideoEncoder(private val executable: String, val codec: String, r
             check(flat.contains("-cq 12") && flat.contains("-maxrate 40000k"))
             check(encoder.dimensions(Rectangle(0, 0, 3840, 2160)) == VideoHeader(3840, 2160, 60))
             check(VideoEncoder("ffmpeg", "libx264").fps == 30)
+            val hevc = VideoEncoder("ffmpeg", "h264_nvenc", 60, mapOf(primary to DxgiOutput(0, 1)), hevc = true)
+            val hevcCommand = hevc.forProfile(VideoProfile(mbps = 6, codec = "hevc")).command(primary).joinToString(" ")
+            check(hevcCommand.contains("-c:v hevc_nvenc") && hevcCommand.contains("hevc_metadata=aud=insert") && hevcCommand.contains("-f hevc") && hevcCommand.contains("-g 180"))
+            check(hevc.command(primary).joinToString(" ").contains("-c:v h264_nvenc") && hevc.command(primary).joinToString(" ").contains("-g 60"))
+            check(encoder.forProfile(VideoProfile(codec = "hevc")).videoCodec == VideoCodec.H264) { "HEVC must fall back when the GPU cannot encode it" }
             val outputsWithMonitors = mapOf(primary to DxgiOutput(0, 1, 0), portrait to DxgiOutput(1, 4, 1))
             val wgc = VideoEncoder("ffmpeg", "h264_nvenc", 60, outputsWithMonitors, gfxCapture = true).forProfile(VideoProfile(drawCursor = false))
             val wgcPortrait = wgc.command(portrait).joinToString(" ")

@@ -73,9 +73,18 @@ fun nalUnits(bytes: ByteArray): List<ByteArray> {
     while (true) result += reader.nextNal() ?: break
     return result
 }
+/** H.264 and HEVC number their NAL types differently; everything that looks inside a packet goes through here. */
+enum class VideoCodec(val id: String, val mime: String, val parameterSets: List<Int>, private val delimiter: Int, private val keyTypes: IntRange) {
+    H264("h264", "video/avc", listOf(7, 8), 9, 5..5) { override fun type(nal: ByteArray) = nal[0].toInt() and 31 },
+    HEVC("hevc", "video/hevc", listOf(32, 33, 34), 35, 16..21) { override fun type(nal: ByteArray) = (nal[0].toInt() shr 1) and 63 };
+    abstract fun type(nal: ByteArray): Int
+    fun isDelimiter(nal: ByteArray) = type(nal) == delimiter
+    fun isKeyframe(unit: ByteArray) = nalUnits(unit).any { type(it) in keyTypes }
+    companion object { fun of(id: String) = entries.first { it.id == id } }
+}
 fun annexB(nal: ByteArray) = byteArrayOf(0, 0, 0, 1) + nal
 
-class AccessUnitReader(input: InputStream) {
+class AccessUnitReader(input: InputStream, private val codec: VideoCodec = VideoCodec.H264) {
     private val reader = AnnexBReader(input)
     private var pending: ByteArray? = null
     fun next(): ByteArray? {
@@ -86,7 +95,7 @@ class AccessUnitReader(input: InputStream) {
             output.write(annexB(nal))
             if (output.size() > MAX_VIDEO_PACKET) throw IOException("Oversized access unit")
             val next = reader.nextNal() ?: return output.toByteArray()
-            if ((next[0].toInt() and 31) == 9) {
+            if (codec.isDelimiter(next)) {
                 pending = next
                 return output.toByteArray()
             }

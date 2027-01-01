@@ -30,13 +30,17 @@ class RemoteClient(
     private val onMetrics: (LiveMetrics) -> Unit = {},
     private val onControl: (Boolean, String) -> Unit = { _, _ -> },
     private val audioEnabled: () -> Boolean = { false },
-    private val audioVolume: () -> Float = { .7f }
+    private val audioVolume: () -> Float = { .7f },
+    private val autoBitrate: () -> Boolean = { true },
+    private val allowHevc: () -> Boolean = { true },
+    private val log: (String) -> Unit = {}
 ) {
     private data class Session(val id: Int, val base: String, val token: String, val input: InputBuffer = InputBuffer()) {
         val clientId = java.util.UUID.randomUUID().toString()
         @Volatile var controlSupported = false
         @Volatile var canControl = true
         @Volatile var audioAvailable = false
+        @Volatile var clipboard = false
         var statsTask: java.util.concurrent.ScheduledFuture<*>? = null
         @Volatile var streamInput = false
         @Volatile var displayCount = 1
@@ -49,6 +53,8 @@ class RemoteClient(
     private data class Frame(val session: Int, val generation: Int, val bitmap: Bitmap)
     private val main = Handler(Looper.getMainLooper())
     private val metrics = MetricsCounter()
+    // Kept across reconnects: a dropped mobile connection should not start again at full bitrate.
+    private val adaptive = com.pocketcoder.protocol.AdaptiveBitrate(profile().mbps)
     private val statusWorker = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "pocketcoder-status").apply { isDaemon = true } }
     private val audioPlayer = AudioPlayer { metrics.audioState = it }
     fun framePresented() { metrics.frame() }
@@ -83,6 +89,8 @@ class RemoteClient(
             try {
                 var h264 = false
                 var targetFps = 30
+                var hevc = false
+                var freezes = 0
                 val streaming = withFrameConnection(open(current, "/health")) { c ->
                     if (c.responseCode == 401 && !legacyMode) {
                         val mode = c.getHeaderField("X-PocketCoder-Auth")
@@ -101,6 +109,9 @@ class RemoteClient(
                     current.audioAvailable = json.optBoolean("audio", false)
                     current.streamInput = json.optString("input") == "stream"
                     h264 = json.optString("video") == "h264"
+                    hevc = h264 && json.optBoolean("hevc", false) && hardwareHevc()
+                    current.clipboard = json.optBoolean("clipboard", false)
+                    log("connected server=${json.optString("version")} video=${json.optString("video")} hevc=$hevc")
                     targetFps = minOf(json.optInt("videoFps", 30).coerceIn(1, 120), displayFps().coerceIn(30, 120))
                     val count = json.optInt("displays", 1)
                     val selected = json.optInt("display", 0)
@@ -120,29 +131,53 @@ class RemoteClient(
                 val supportsH264 = h264
                 var previousGeneration = current.videoGeneration.get()
                 var failures = 0
+                var networkFailures = 0
                 while (isCurrent(current) && active && !Thread.currentThread().isInterrupted) {
                     if (current.switching) { Thread.sleep(10); continue }
                     val generation = current.videoGeneration.get()
                     if (generation != previousGeneration) {
-                        previousGeneration = generation; failures = 0; h264 = supportsH264
+                        previousGeneration = generation; failures = 0; networkFailures = 0; h264 = supportsH264
                     }
                     val videoRunning = { isCurrent(current) && active && !current.switching && current.videoGeneration.get() == generation }
+                    val adapting = java.util.concurrent.atomic.AtomicBoolean(false)
+                    var opened = false
                     val decodedFrame = java.util.concurrent.atomic.AtomicBoolean(false)
                     try {
                         if (h264) {
                             val surface = videoSurface()?.takeIf { it.isValid }
                             if (surface == null) { Thread.sleep(20); continue }
-                            val c = VideoConnection(current.base, "/video?${profile().copy(fps = minOf(targetFps, profile().fps)).query}", current.token)
+                            val wanted = profile()
+                            val automatic = autoBitrate()
+                            adaptive.limit(wanted.mbps)
+                            val mbps = if (automatic) adaptive.current else wanted.mbps
+                            val codec = if (hevc && allowHevc()) com.pocketcoder.protocol.VideoCodec.HEVC else com.pocketcoder.protocol.VideoCodec.H264
+                            // On a very slow link sharp text matters more than smooth motion.
+                            val fps = minOf(targetFps, wanted.fps, if (mbps <= 6) 30 else 120)
+                            val request = wanted.copy(fps = fps, mbps = mbps, codec = codec.id)
+                            metrics.limitMbps = mbps; metrics.codec = if (codec == com.pocketcoder.protocol.VideoCodec.HEVC) "HEVC" else "H.264"
+                            log("video request ${request.query}")
+                            val c = VideoConnection(current.base, "/video?${request.query}", current.token)
                             videoConnection.set(c)
                             try {
                                 if (!videoRunning()) continue
-                                decodeH264(c.body().buffered(65536), surface, videoRunning, { w, h ->
+                                val body = c.body().buffered(65536)
+                                opened = true
+                                adaptive.begin()
+                                decodeVideo(body, surface, codec, { videoRunning() && !adapting.get() }, { w, h ->
                                     decodedFrame.set(true)
                                     main.post { if (videoRunning()) {
                                         onVideoSize(w, h)
-                                        onState(true, "연결됨 · H.264 · 목표 ${minOf(targetFps, profile().fps)}fps")
+                                        onState(true, "연결됨 · ${metrics.codec} · 목표 ${fps}fps")
                                     } }
-                                }, onPacket = { metrics.packet(it) }, onDecoded = { metrics.decode = it })
+                                }, onPacket = {
+                                    metrics.packet(it.bytes.size)
+                                    val before = adaptive.current
+                                    if (adaptive.packet(System.nanoTime() / 1000, it.timeUs, it.bytes.size) && automatic) {
+                                        log("bitrate $before -> ${adaptive.current} Mbps lag=${adaptive.lagMs}ms")
+                                        adapting.set(true)
+                                    }
+                                    metrics.lag = adaptive.lagMs
+                                }, onDecoded = { metrics.decode = it })
                             } finally { videoConnection.compareAndSet(c, null); c.close() }
                         } else if (streaming) {
                             withFrameConnection(open(current, "/stream")) { c ->
@@ -174,6 +209,22 @@ class RemoteClient(
                         if (!videoRunning()) continue
                         if (decodedFrame.get()) failures = 0
                         if (e is VideoBusyException) { Thread.sleep(30); continue }
+                        log("video error ${e.javaClass.simpleName}: ${e.message}")
+                        // Losing the network says nothing about the decoder: do not fall back to a heavier format for it.
+                        val network = h264 && (e is java.net.SocketException || e is java.net.SocketTimeoutException && (!opened || decodedFrame.get()))
+                        if (network) {
+                            if (autoBitrate()) adaptive.failed(System.nanoTime() / 1000)
+                            if (++networkFailures >= 4) throw IOException("PC 화면 연결 끊김: ${e.message}")
+                            Thread.sleep(450)
+                            continue
+                        }
+                        networkFailures = 0
+                        if (hevc && allowHevc() && (!decodedFrame.get() || e is VideoFrozenException && ++freezes >= 3)) {
+                            hevc = false; failures = 0
+                            log("HEVC disabled for this connection")
+                            state(current, true, "H.264로 영상 재시도 중")
+                            continue
+                        }
                         if (h264 && ++failures >= 3 && targetFps > 60) {
                             targetFps = 60; failures = 0
                             state(current, true, "H.264 60fps로 영상 재시도 중")
@@ -189,6 +240,7 @@ class RemoteClient(
                 }
             } catch (e: Exception) {
                 if (isCurrent(current)) {
+                    log("connection lost ${e.javaClass.simpleName}: ${e.message}")
                     active = false
                     state(current, false, "${e.message ?: "연결 실패"} · 자동 재연결 중")
                     main.postDelayed({
@@ -363,6 +415,7 @@ class RemoteClient(
         if (!current.controlSupported) return
         monitorWorker.execute { try { updateControl(current, controlRequest(current, "claim")) } catch (e: Exception) { state(current, true, e.message ?: "조작권 요청 실패") } }
     }
+    private var statusCount = 0
     private fun pollStatus(current: Session) {
         val started = System.nanoTime()
         val c = open(current, if (current.controlSupported) "/status?client=${current.clientId}" else "/health")
@@ -378,6 +431,7 @@ class RemoteClient(
                 else updateControl(current, it)
             }
             val snapshot = metrics.snapshot()
+            if (++statusCount % 10 == 0) log("stats fps=${snapshot.fps.toInt()} mbps=${"%.1f".format(java.util.Locale.ROOT, snapshot.mbps)} limit=${snapshot.limitMbps} codec=${snapshot.codec} lag=${snapshot.lagMs}ms rtt=${snapshot.rttMs}ms decode=${snapshot.decodeMs}ms")
             main.post { if (isCurrent(current)) onMetrics(snapshot) }
         } catch (_: Exception) {
             if (isCurrent(current)) { metrics.inputState = "연결 확인 중"; val snapshot = metrics.snapshot(); main.post { if (isCurrent(current)) onMetrics(snapshot) } }
@@ -389,6 +443,48 @@ class RemoteClient(
         current.videoGeneration.incrementAndGet()
         videoConnection.getAndSet(null)?.close()
         onDisplayChanging()
+    }
+    /** Keep showing the last picture while a new keyframe is requested. */
+    fun restartVideo() {
+        val current = session ?: return
+        if (!active) return
+        log("manual video refresh")
+        current.videoGeneration.incrementAndGet()
+        videoConnection.getAndSet(null)?.close()
+    }
+    fun readClipboard(result: (String?, String?) -> Unit) = clipboard("GET", null, result)
+    fun writeClipboard(text: String, result: (String?, String?) -> Unit) = clipboard("POST", text.toByteArray(Charsets.UTF_8), result)
+    /** Calls back on the main thread with (text, error); exactly one of them is set. */
+    private fun clipboard(method: String, body: ByteArray?, result: (String?, String?) -> Unit) {
+        val current = session
+        val problem = when {
+            current == null || !active -> "먼저 PC를 연결하세요"
+            !current.clipboard -> "PC 프로그램을 업데이트해야 쓸 수 있습니다"
+            !current.canControl -> "먼저 조작권을 가져오세요"
+            body != null && body.size > 1_048_576 -> "복사한 글이 너무 깁니다 (최대 1MB)"
+            else -> null
+        }
+        if (problem != null || current == null) { result(null, problem); return }
+        monitorWorker.execute {
+            var text: String? = null; var error: String? = null
+            try {
+                val c = open(current, "/clipboard?client=${current.clientId}", method)
+                try {
+                    if (body != null) {
+                        c.doOutput = true; c.setFixedLengthStreamingMode(body.size)
+                        c.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+                        c.outputStream.use { it.write(body) }
+                    }
+                    when (c.responseCode) {
+                        200 -> text = c.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                        409 -> error = "먼저 조작권을 가져오세요"
+                        413 -> error = "복사한 글이 너무 깁니다 (최대 1MB)"
+                        else -> error = "클립보드 요청 실패 (HTTP ${c.responseCode})"
+                    }
+                } finally { c.disconnect() }
+            } catch (_: Exception) { error = "클립보드 전송 실패 · 네트워크를 확인하세요" }
+            main.post { if (isCurrent(current)) result(text, error) }
+        }
     }
     fun refreshAudio() {
         val current = session
